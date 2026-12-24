@@ -1,0 +1,127 @@
+# Truss
+
+**A headless, domain-agnostic foundation for multi-agent orchestration and federated remote compute.**
+
+Truss is the structural framework beneath vertical AI-native software. It carries no UI, makes no assumptions about Git or code editors, and exposes strict, versioned contracts so specialized industry applications can be built cleanly on top of it:
+
+- **`Stage`** — Short-form drama & video production (scripts, storyboards, generative video pipelines, frame review)
+- **`Beam`** — CAD & parametric engineering (modeling solvers, simulation workers, 3D spatial review)
+- **`Cue`** — Animation & motion production (keyframe pipelines, remote render farms, shot review)
+- *...and any other creative or engineering domain that coordinates specialized agents, local tools, remote GPUs, and human approvals.*
+
+> **Inspiration**: Truss is **inspired by [Orca](https://github.com/stablyai/orca)** — specifically its headless-first runtime (`orcad`), durable SQLite multi-agent orchestration, human decision gates, and cross-machine federation — re-imagined from first principles as a zero-UI, domain-agnostic foundation for industries beyond software engineering.
+
+---
+
+## Vision
+
+Software engineering was only the first domain to adopt autonomous, multi-agent workflows. Every knowledge-intensive creative and engineering industry — filmmaking, industrial CAD, 3D animation, architecture, scientific simulation — faces the exact same infrastructure challenges:
+
+1. **Multi-agent coordination**: Breaking complex projects into dependency graphs (DAGs) executed by heterogeneous agents and specialized tools, with durable state, retries, and inter-agent messaging.
+2. **Remote & heterogeneous compute**: Seamlessly dispatching work from a lightweight local machine to remote GPU workstations, render nodes, or cloud hosts over a unified protocol.
+3. **Human-in-the-loop (HITL) control**: Pausing automated pipelines at explicit **Decision Gates** so humans can review multimodal artifacts, leave structured spatial/temporal annotations, approve, or send work back for revision.
+4. **Clean separation of concerns**: Vertical industry products should focus 100% on domain UX, domain viewers, and domain workers — never rebuilding RPC framing, durable DAG engines, or remote node federation from scratch.
+
+**Truss** exists to be that load-bearing skeleton: **zero UI, strict contracts, symmetric local/remote nodes, and pluggable executors.**
+
+---
+
+## Architecture at a Glance
+
+```text
+  [ Stage (Drama) ]   [ Beam (CAD) ]   [ Cue (Animation) ]   [ truss-cli ]
+           \                 |                  /                  /
+            +----------------+-----------------+------------------+
+                             |
+             @truss/sdk  +  @truss/protocol   (Strict Contract Boundary)
+                             |
+        +--------------------+--------------------+
+        |      Local trussd (Coordinator Node)    |
+        |  - @truss/transport (Unix Socket / WS)  |
+        |  - @truss/orchestrator (SQLite DAG)     |
+        |  - @truss/runtime (Workspace/Artifacts) |
+        |  - Node Federation Manager              |
+        +--------------------+--------------------+
+                             |  WebSocket RPC + Event Streaming
+        +--------------------+--------------------+
+        |      Remote trussd (Compute Node)       |
+        |  - Same runtime, zero Electron/UI       |
+        |  - Pluggable WorkerExecutors            |
+        +-----------------------------------------+
+```
+
+Read the full specification in [`docs/architecture.md`](./docs/architecture.md).
+
+---
+
+## Core Primitives
+
+| Primitive | Role |
+| :--- | :--- |
+| **`Workspace`** | Domain-agnostic project container (root path, domain tag, metadata) with no Git assumption. |
+| **`WorkerExecutor`** | Pluggable execution SPI (`start`, `sendInput`, `cancel`, structured `WorkerEvent` stream) replacing terminal/PTY coupling. |
+| **`Orchestrator`** | SQLite-backed durable DAG engine (`Run` → `Task` → `Dispatch`) with retries, **Decision Gates**, and inter-agent **Mailbox**. |
+| **`Artifact`** | Multimodal output registry with lineage (`parentArtifactId`) and universal anchors (`text-range`, `timecode`, `frame`, `spatial-3d`, `custom`). |
+| **`Node & Federation`** | Symmetric local/remote `trussd` nodes identified by Ed25519 key fingerprints, connected over WebSocket RPC for cross-machine task dispatch. |
+
+---
+
+## Monorepo Layout
+
+```text
+truss/
+├── packages/
+│   ├── protocol/         # Zod schemas & TypeScript contracts (RPC, events, DAG, artifacts, nodes)
+│   ├── transport/        # Unix socket & WebSocket RPC server/client, framing, token auth, streaming
+│   ├── orchestrator/     # Durable SQLite DAG engine, state machine, decision gates, mailbox, event log
+│   ├── runtime/          # Headless core runtime: workspaces, artifacts, worker registry, federation
+│   └── sdk/              # Typed client SDK & plugin authoring helpers for Stage / Beam / Cue
+├── apps/
+│   ├── trussd/           # Headless node daemon (runs locally or on remote compute machines)
+│   └── truss-cli/        # CLI for node inspection, pairing, DAG submission, and gate resolution
+├── examples/
+│   └── mock-federation/  # End-to-end M1 demo: 2 trussd nodes + mock workers + DAG + remote dispatch + gate
+└── docs/
+    └── architecture.md   # Technical architecture and contract specification
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js 24+** (uses built-in `node:sqlite`, zero native C++ compilation required)
+- **pnpm 10+**
+
+### Install, Build, and Test
+
+```bash
+pnpm install
+pnpm build
+pnpm test
+```
+
+### Run the Cross-Node Federation Demo
+
+Starts two independent headless `trussd` nodes (`local-coordinator` and `remote-gpu-node`), pairs them over WebSocket, submits a 4-task DAG that dispatches parallel workers to the remote node, pauses at a human Decision Gate, approves it, and converges:
+
+```bash
+pnpm demo:federation
+```
+
+### Run a Standalone `trussd` Node & Query via CLI
+
+```bash
+# Terminal 1: start a headless node with built-in mock workers enabled
+pnpm --filter @truss/trussd start -- --name local-node --port 7420 --token dev-secret --mock-workers
+
+# Terminal 2: inspect node info via truss-cli
+pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420 --token dev-secret
+```
+
+---
+
+## License
+
+MIT

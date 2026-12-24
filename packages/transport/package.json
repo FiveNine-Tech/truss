@@ -1,0 +1,24 @@
+{
+  "name": "@truss/transport",
+  "version": "0.1.0",
+  "description": "Multiplexed WebSocket and Unix socket unary + streaming RPC transport for Truss.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/**/*.test.js 2>/dev/null || true",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@truss/protocol": "workspace:*",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  }
+}

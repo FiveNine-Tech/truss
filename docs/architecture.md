@@ -1,0 +1,75 @@
+# Truss Technical Architecture
+
+Truss is a headless, domain-agnostic foundation for multi-agent orchestration and federated remote execution. It is **inspired by [Orca](https://github.com/stablyai/orca)** while intentionally shedding UI, terminal/PTY coupling, and Git/IDE assumptions so vertical industry applications (`Stage`, `Beam`, `Cue`, etc.) can treat Truss as a pure infrastructure layer.
+
+---
+
+## 1. Design Principles
+
+1. **Zero UI**: No Electron, React, DOM, or terminal rendering in the Truss repository. All clients talk over versioned RPC and event streams.
+2. **Domain-Agnostic Primitives**: Workspaces are generic asset containers; Workers are pluggable `WorkerExecutor`s; Artifacts carry multimodal URIs and universal review anchors.
+3. **Symmetric Local & Remote Nodes**: Local and remote machines run the exact same `trussd` runtime and protocol.
+4. **Composition Over Inheritance**: Core services (`WorkspaceStore`, `ArtifactStore`, `WorkerRegistry`, `Orchestrator`, `FederationManager`) are composed explicitly rather than stacked in a deep class hierarchy.
+5. **Strict Dependency Boundaries**: Upper-layer apps depend **only** on `@truss/sdk` and `@truss/protocol`.
+
+---
+
+## 2. Package Dependency Graph
+
+```text
+@truss/protocol       (zero internal deps; Zod schemas + wire types)
+   ├── @truss/transport     (Unix socket & WebSocket unary + streaming RPC)
+   ├── @truss/orchestrator  (node:sqlite DAG scheduler, gates, mailbox, event log)
+   └── @truss/sdk           (typed client + plugin authoring interface)
+         ↑
+@truss/runtime        (composes protocol + transport + orchestrator + federation)
+   ├── @truss/trussd        (headless daemon binary)
+   └── @truss/cli           (command-line client)
+```
+
+---
+
+## 3. Upper-Layer Contract Boundary
+
+Upper-layer industry apps interact with Truss through three explicit contracts:
+
+### 3.1 Control API (RPC Methods)
+
+All RPC calls are validated against `@truss/protocol` Zod schemas and return typed envelopes (`{ ok: true, result }` or `{ ok: false, error }`):
+
+- `node.info` — Node identity (`nodeId`, Ed25519 `fingerprint`, `name`, `capabilities`, registered `executors`).
+- `node.peers.connect` / `node.peers.disconnect` / `node.peers.list` — Manage remote `trussd` peer connections.
+- `workspace.create` / `workspace.get` / `workspace.list` / `workspace.delete` — Manage domain project containers.
+- `run.create` / `run.get` / `run.list` / `run.cancel` — Submit and control DAG runs.
+- `task.get` / `task.sendInput` — Inspect a task or answer an active worker question.
+- `gate.list` / `gate.resolve` — Inspect pending human decision gates and submit `approve` / `reject` / `revise`.
+- `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
+- `mailbox.send` / `mailbox.list` — Send and read structured inter-agent messages within a run.
+- `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`).
+- `federation.dispatch` (Internal peer-to-peer streaming RPC) — Executes a task on a remote `trussd` peer and streams `WorkerEvent`s back to the coordinator node.
+
+### 3.2 Extension SPI (`TrussPlugin` & `WorkerExecutor`)
+
+Industry packages register domain-specific executors without touching core code:
+
+- `WorkerExecutor`: implements `kind`, optional `requiredCapabilities`, and `start(ctx) -> WorkerHandle`.
+- `TrussPlugin`: bundles executors and optional lifecycle hooks (`beforeDispatch`, `afterArtifact`) loaded into `trussd`.
+
+### 3.3 Transport Layer
+
+- **WebSocket (`ws://` / `wss://`)**: Primary transport for remote nodes and cross-machine federation, authenticated via Bearer token and verified by peer Ed25519 fingerprint.
+- **Unix Domain Socket / Named Pipe (`unix://` / `pipe://`)**: Local same-machine IPC without TCP port contention.
+- Both transports share the exact same JSON-frame multiplexing protocol supporting concurrent unary requests, long-lived server-to-client streams, and cancellation.
+
+---
+
+## 4. Orchestration State Machine
+
+Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`, and `Event` is durably persisted in SQLite (`node:sqlite` in WAL mode):
+
+- Tasks start `pending` and transition to `ready` once every task in `dependsOn` reaches `succeeded`.
+- If `gateBefore` is true, a `ready` task opens a `Gate` (`awaiting_gate`) until an external client resolves it.
+- Approved/ready tasks are dispatched either locally or via `FederationManager` to a matching peer node (by explicit `targetNode` or `requiredCapabilities`).
+- Workers emit structured `WorkerEvent`s (`log`, `progress`, `message`, `artifact`, `question`, `completed`, `failed`).
+- If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
+- Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`.

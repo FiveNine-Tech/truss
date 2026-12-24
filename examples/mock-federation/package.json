@@ -1,0 +1,19 @@
+{
+  "name": "@truss/example-mock-federation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "End-to-end M1 demonstration of Truss multi-agent DAG orchestration and cross-node federation.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "test": "node dist/index.js",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@truss/runtime": "workspace:*",
+    "@truss/sdk": "workspace:*"
+  }
+}

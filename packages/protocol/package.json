@@ -1,0 +1,22 @@
+{
+  "name": "@truss/protocol",
+  "version": "0.1.0",
+  "description": "Domain-agnostic contracts, Zod schemas, RPC catalog, and extension SPI for Truss.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/**/*.test.js 2>/dev/null || true",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  }
+}

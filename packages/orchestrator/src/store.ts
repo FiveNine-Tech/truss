@@ -1,0 +1,879 @@
+import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import type {
+  Artifact,
+  ArtifactAnchor,
+  ArtifactAnnotation,
+  ArtifactDraft,
+  GateDecision,
+  GateRecord,
+  GateStatus,
+  MailMessage,
+  RunRecord,
+  RunStatus,
+  RuntimeEventEnvelope,
+  RuntimeEventPayload,
+  TaskRecord,
+  TaskSpec,
+  TaskStatus,
+  Workspace
+} from '@truss/protocol'
+import { TrussRpcError } from '@truss/transport'
+
+export interface InternalTaskMeta {
+  gateBefore?: boolean | { prompt?: string }
+  gateAfter?: boolean | { prompt?: string }
+}
+
+export class TrussStore {
+  private readonly db: DatabaseSync
+  private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
+
+  constructor(dbPath: string) {
+    this.db = new DatabaseSync(dbPath)
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;')
+    }
+    this.db.exec('PRAGMA foreign_keys = ON;')
+    this.initSchema()
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  onEvent(listener: (envelope: RuntimeEventEnvelope) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => this.eventListeners.delete(listener)
+  }
+
+  appendEvent(
+    event: RuntimeEventPayload,
+    scope?: { runId?: string; workspaceId?: string }
+  ): RuntimeEventEnvelope {
+    const ts = Date.now()
+    const runId = scope?.runId ?? ('runId' in event ? event.runId : 'gate' in event ? event.gate.runId : 'artifact' in event ? event.artifact.runId : 'message' in event ? event.message.runId : null)
+    const workspaceId =
+      scope?.workspaceId ??
+      ('workspaceId' in event
+        ? event.workspaceId
+        : 'artifact' in event
+          ? event.artifact.workspaceId
+          : null)
+
+    const stmt = this.db.prepare(
+      `INSERT INTO events (ts, run_id, workspace_id, payload_json) VALUES (?, ?, ?, ?)`
+    )
+    const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
+    const envelope: RuntimeEventEnvelope = {
+      seq: Number(res.lastInsertRowid),
+      ts,
+      event
+    }
+    for (const listener of this.eventListeners) {
+      listener(envelope)
+    }
+    return envelope
+  }
+
+  listEvents(filter: {
+    afterSeq?: number
+    runId?: string
+    workspaceId?: string
+  }): RuntimeEventEnvelope[] {
+    const clauses: string[] = []
+    const values: (string | number)[] = []
+    if (filter.afterSeq !== undefined) {
+      clauses.push('seq > ?')
+      values.push(filter.afterSeq)
+    }
+    if (filter.runId !== undefined) {
+      clauses.push('run_id = ?')
+      values.push(filter.runId)
+    }
+    if (filter.workspaceId !== undefined) {
+      clauses.push('workspace_id = ?')
+      values.push(filter.workspaceId)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = this.db
+      .prepare(`SELECT seq, ts, payload_json FROM events ${where} ORDER BY seq ASC`)
+      .all(...values) as { seq: number; ts: number; payload_json: string }[]
+
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      ts: Number(row.ts),
+      event: JSON.parse(row.payload_json) as RuntimeEventPayload
+    }))
+  }
+
+  // --- Workspaces ---
+
+  createWorkspace(input: {
+    name: string
+    domain: string
+    nodeId: string
+    rootPath: string
+    metadata: Record<string, unknown>
+  }): Workspace {
+    const now = new Date().toISOString()
+    const ws: Workspace = {
+      id: `ws_${randomUUID().slice(0, 12)}`,
+      name: input.name,
+      domain: input.domain,
+      nodeId: input.nodeId,
+      rootPath: input.rootPath,
+      metadata: input.metadata,
+      createdAt: now,
+      updatedAt: now
+    }
+    this.db
+      .prepare(
+        `INSERT INTO workspaces (id, name, domain, node_id, root_path, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        ws.id,
+        ws.name,
+        ws.domain,
+        ws.nodeId,
+        ws.rootPath,
+        JSON.stringify(ws.metadata),
+        ws.createdAt,
+        ws.updatedAt
+      )
+    return ws
+  }
+
+  getWorkspace(workspaceId: string): Workspace {
+    const row = this.db
+      .prepare(`SELECT * FROM workspaces WHERE id = ?`)
+      .get(workspaceId) as Record<string, unknown> | undefined
+    if (!row) {
+      throw new TrussRpcError('NOT_FOUND', `Workspace not found: ${workspaceId}`)
+    }
+    return this.mapWorkspace(row)
+  }
+
+  listWorkspaces(domain?: string): Workspace[] {
+    const rows = (
+      domain
+        ? this.db
+            .prepare(`SELECT * FROM workspaces WHERE domain = ? ORDER BY created_at DESC`)
+            .all(domain)
+        : this.db.prepare(`SELECT * FROM workspaces ORDER BY created_at DESC`).all()
+    ) as Record<string, unknown>[]
+    return rows.map((r) => this.mapWorkspace(r))
+  }
+
+  deleteWorkspace(workspaceId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM workspaces WHERE id = ?`).run(workspaceId)
+    return Number(res.changes) > 0
+  }
+
+  // --- Runs & Tasks ---
+
+  createRun(input: {
+    workspaceId: string
+    title?: string
+    metadata: Record<string, unknown>
+    tasks: readonly TaskSpec[]
+  }): RunRecord {
+    this.getWorkspace(input.workspaceId)
+    const runId = `run_${randomUUID().slice(0, 12)}`
+    const now = new Date().toISOString()
+
+    this.db.exec('BEGIN')
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO runs (id, workspace_id, title, status, metadata_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          runId,
+          input.workspaceId,
+          input.title ?? null,
+          'running',
+          JSON.stringify(input.metadata),
+          now,
+          now
+        )
+
+      const insertTask = this.db.prepare(
+        `INSERT INTO tasks (
+          run_id, task_id, title, executor_kind, depends_on_json, target_json,
+          input_json, gate_meta_json, status, assigned_node_id, current_dispatch_id,
+          attempts, max_retries, summary, output_json, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+
+      for (const task of input.tasks) {
+        const gateMeta: InternalTaskMeta = {
+          gateBefore: task.gateBefore,
+          gateAfter: task.gateAfter
+        }
+        insertTask.run(
+          runId,
+          task.id,
+          task.title ?? null,
+          task.executorKind,
+          JSON.stringify(task.dependsOn),
+          task.target ? JSON.stringify(task.target) : null,
+          JSON.stringify(task.input),
+          JSON.stringify(gateMeta),
+          'pending',
+          null,
+          null,
+          0,
+          task.maxRetries,
+          null,
+          null,
+          null,
+          now,
+          now
+        )
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+
+    return this.getRun(runId)
+  }
+
+  getRun(runId: string): RunRecord {
+    const row = this.db
+      .prepare(`SELECT * FROM runs WHERE id = ?`)
+      .get(runId) as Record<string, unknown> | undefined
+    if (!row) {
+      throw new TrussRpcError('NOT_FOUND', `Run not found: ${runId}`)
+    }
+    const tasks = this.listTasksForRun(runId)
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id),
+      ...(row.title !== null ? { title: String(row.title) } : {}),
+      status: String(row.status) as RunStatus,
+      metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+      tasks,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    }
+  }
+
+  listRuns(workspaceId?: string): RunRecord[] {
+    const rows = (
+      workspaceId
+        ? this.db
+            .prepare(`SELECT id FROM runs WHERE workspace_id = ? ORDER BY created_at DESC`)
+            .all(workspaceId)
+        : this.db.prepare(`SELECT id FROM runs ORDER BY created_at DESC`).all()
+    ) as { id: string }[]
+    return rows.map((r) => this.getRun(r.id))
+  }
+
+  updateRunStatus(runId: string, status: RunStatus): void {
+    const now = new Date().toISOString()
+    this.db
+      .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ?`)
+      .run(status, now, runId)
+  }
+
+  getTask(runId: string, taskId: string): TaskRecord {
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE run_id = ? AND task_id = ?`)
+      .get(runId, taskId) as Record<string, unknown> | undefined
+    if (!row) {
+      throw new TrussRpcError('NOT_FOUND', `Task not found: ${runId}/${taskId}`)
+    }
+    return this.mapTask(row)
+  }
+
+  getTaskGateMeta(runId: string, taskId: string): InternalTaskMeta {
+    const row = this.db
+      .prepare(`SELECT gate_meta_json FROM tasks WHERE run_id = ? AND task_id = ?`)
+      .get(runId, taskId) as { gate_meta_json: string } | undefined
+    if (!row) return {}
+    return JSON.parse(row.gate_meta_json) as InternalTaskMeta
+  }
+
+  listTasksForRun(runId: string): TaskRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks WHERE run_id = ? ORDER BY rowid ASC`)
+      .all(runId) as Record<string, unknown>[]
+    return rows.map((r) => this.mapTask(r))
+  }
+
+  updateTask(
+    runId: string,
+    taskId: string,
+    patch: {
+      status?: TaskStatus
+      assignedNodeId?: string | null
+      currentDispatchId?: string | null
+      attempts?: number
+      input?: Record<string, unknown>
+      summary?: string | null
+      output?: unknown
+      error?: string | null
+    }
+  ): TaskRecord {
+    const current = this.getTask(runId, taskId)
+    const now = new Date().toISOString()
+    this.db
+      .prepare(
+        `UPDATE tasks
+         SET status = ?,
+             assigned_node_id = ?,
+             current_dispatch_id = ?,
+             attempts = ?,
+             input_json = ?,
+             summary = ?,
+             output_json = ?,
+             error = ?,
+             updated_at = ?
+         WHERE run_id = ? AND task_id = ?`
+      )
+      .run(
+        patch.status ?? current.status,
+        patch.assignedNodeId !== undefined ? patch.assignedNodeId : current.assignedNodeId,
+        patch.currentDispatchId !== undefined ? patch.currentDispatchId : current.currentDispatchId,
+        patch.attempts ?? current.attempts,
+        JSON.stringify(patch.input ?? current.input),
+        patch.summary !== undefined ? patch.summary : current.summary,
+        patch.output !== undefined
+          ? JSON.stringify(patch.output)
+          : current.output !== undefined
+            ? JSON.stringify(current.output)
+            : null,
+        patch.error !== undefined ? patch.error : current.error,
+        now,
+        runId,
+        taskId
+      )
+    return this.getTask(runId, taskId)
+  }
+
+  recordDispatch(input: {
+    dispatchId: string
+    runId: string
+    taskId: string
+    nodeId: string
+    attempt: number
+  }): void {
+    const now = new Date().toISOString()
+    this.db
+      .prepare(
+        `INSERT INTO dispatches (id, run_id, task_id, node_id, attempt, status, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(input.dispatchId, input.runId, input.taskId, input.nodeId, input.attempt, 'running', now)
+  }
+
+  finishDispatch(dispatchId: string, status: 'succeeded' | 'failed' | 'cancelled'): void {
+    const now = new Date().toISOString()
+    this.db
+      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ?`)
+      .run(status, now, dispatchId)
+  }
+
+  // --- Decision Gates ---
+
+  createGate(input: {
+    runId: string
+    taskId: string
+    phase: 'before' | 'after'
+    prompt: string
+  }): GateRecord {
+    const now = new Date().toISOString()
+    const gate: GateRecord = {
+      id: `gate_${randomUUID().slice(0, 12)}`,
+      runId: input.runId,
+      taskId: input.taskId,
+      phase: input.phase,
+      prompt: input.prompt,
+      status: 'open',
+      feedback: null,
+      resolvedBy: null,
+      createdAt: now,
+      resolvedAt: null
+    }
+    this.db
+      .prepare(
+        `INSERT INTO gates (id, run_id, task_id, phase, prompt, status, feedback, resolved_by, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        gate.id,
+        gate.runId,
+        gate.taskId,
+        gate.phase,
+        gate.prompt,
+        gate.status,
+        null,
+        null,
+        gate.createdAt,
+        null
+      )
+    return gate
+  }
+
+  getGate(gateId: string): GateRecord {
+    const row = this.db
+      .prepare(`SELECT * FROM gates WHERE id = ?`)
+      .get(gateId) as Record<string, unknown> | undefined
+    if (!row) {
+      throw new TrussRpcError('NOT_FOUND', `Gate not found: ${gateId}`)
+    }
+    return this.mapGate(row)
+  }
+
+  hasApprovedGate(runId: string, taskId: string, phase: 'before' | 'after'): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM gates WHERE run_id = ? AND task_id = ? AND phase = ? AND status = 'approved' LIMIT 1`
+      )
+      .get(runId, taskId, phase)
+    return row !== undefined
+  }
+
+  listGates(filter?: { runId?: string; status?: GateStatus }): GateRecord[] {
+    const clauses: string[] = []
+    const values: string[] = []
+    if (filter?.runId) {
+      clauses.push('run_id = ?')
+      values.push(filter.runId)
+    }
+    if (filter?.status) {
+      clauses.push('status = ?')
+      values.push(filter.status)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = this.db
+      .prepare(`SELECT * FROM gates ${where} ORDER BY created_at ASC`)
+      .all(...values) as Record<string, unknown>[]
+    return rows.map((r) => this.mapGate(r))
+  }
+
+  resolveGateRecord(input: {
+    gateId: string
+    decision: GateDecision
+    feedback?: string
+    resolvedBy: string
+  }): GateRecord {
+    const gate = this.getGate(input.gateId)
+    if (gate.status !== 'open') {
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is already ${gate.status}`)
+    }
+    const statusMap: Record<GateDecision, GateStatus> = {
+      approve: 'approved',
+      reject: 'rejected',
+      revise: 'revised'
+    }
+    const now = new Date().toISOString()
+    this.db
+      .prepare(
+        `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`
+      )
+      .run(statusMap[input.decision], input.feedback ?? null, input.resolvedBy, now, gate.id)
+    return this.getGate(gate.id)
+  }
+
+  // --- Artifacts & Annotations ---
+
+  createArtifact(input: {
+    workspaceId: string
+    runId: string
+    taskId: string
+    dispatchId: string
+    draft: ArtifactDraft
+  }): Artifact {
+    const now = new Date().toISOString()
+    const artifact: Artifact = {
+      id: `art_${randomUUID().slice(0, 12)}`,
+      workspaceId: input.workspaceId,
+      runId: input.runId,
+      taskId: input.taskId,
+      dispatchId: input.dispatchId,
+      kind: input.draft.kind,
+      mimeType: input.draft.mimeType,
+      uri: input.draft.uri,
+      ...(input.draft.sizeBytes !== undefined ? { sizeBytes: input.draft.sizeBytes } : {}),
+      ...(input.draft.sha256 !== undefined ? { sha256: input.draft.sha256 } : {}),
+      ...(input.draft.parentArtifactId !== undefined
+        ? { parentArtifactId: input.draft.parentArtifactId }
+        : {}),
+      metadata: input.draft.metadata ?? {},
+      createdAt: now
+    }
+    this.db
+      .prepare(
+        `INSERT INTO artifacts (
+          id, workspace_id, run_id, task_id, dispatch_id, kind, mime_type,
+          uri, size_bytes, sha256, parent_artifact_id, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        artifact.id,
+        artifact.workspaceId,
+        artifact.runId,
+        artifact.taskId,
+        artifact.dispatchId,
+        artifact.kind,
+        artifact.mimeType,
+        artifact.uri,
+        artifact.sizeBytes ?? null,
+        artifact.sha256 ?? null,
+        artifact.parentArtifactId ?? null,
+        JSON.stringify(artifact.metadata),
+        artifact.createdAt
+      )
+    return artifact
+  }
+
+  getArtifact(artifactId: string): { artifact: Artifact; annotations: ArtifactAnnotation[] } {
+    const row = this.db
+      .prepare(`SELECT * FROM artifacts WHERE id = ?`)
+      .get(artifactId) as Record<string, unknown> | undefined
+    if (!row) {
+      throw new TrussRpcError('NOT_FOUND', `Artifact not found: ${artifactId}`)
+    }
+    const annotationRows = this.db
+      .prepare(`SELECT * FROM artifact_annotations WHERE artifact_id = ? ORDER BY created_at ASC`)
+      .all(artifactId) as Record<string, unknown>[]
+    return {
+      artifact: this.mapArtifact(row),
+      annotations: annotationRows.map((r) => this.mapAnnotation(r))
+    }
+  }
+
+  listArtifacts(filter?: {
+    workspaceId?: string
+    runId?: string
+    taskId?: string
+  }): Artifact[] {
+    const clauses: string[] = []
+    const values: string[] = []
+    if (filter?.workspaceId) {
+      clauses.push('workspace_id = ?')
+      values.push(filter.workspaceId)
+    }
+    if (filter?.runId) {
+      clauses.push('run_id = ?')
+      values.push(filter.runId)
+    }
+    if (filter?.taskId) {
+      clauses.push('task_id = ?')
+      values.push(filter.taskId)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = this.db
+      .prepare(`SELECT * FROM artifacts ${where} ORDER BY created_at ASC`)
+      .all(...values) as Record<string, unknown>[]
+    return rows.map((r) => this.mapArtifact(r))
+  }
+
+  listArtifactsForTasks(runId: string, taskIds: readonly string[]): Artifact[] {
+    if (taskIds.length === 0) return []
+    const placeholders = taskIds.map(() => '?').join(', ')
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM artifacts WHERE run_id = ? AND task_id IN (${placeholders}) ORDER BY created_at ASC`
+      )
+      .all(runId, ...taskIds) as Record<string, unknown>[]
+    return rows.map((r) => this.mapArtifact(r))
+  }
+
+  addAnnotation(input: {
+    artifactId: string
+    author: string
+    anchor: ArtifactAnchor
+    comment: string
+  }): ArtifactAnnotation {
+    this.getArtifact(input.artifactId)
+    const now = new Date().toISOString()
+    const annotation: ArtifactAnnotation = {
+      id: `ann_${randomUUID().slice(0, 12)}`,
+      artifactId: input.artifactId,
+      author: input.author,
+      anchor: input.anchor,
+      comment: input.comment,
+      createdAt: now
+    }
+    this.db
+      .prepare(
+        `INSERT INTO artifact_annotations (id, artifact_id, author, anchor_json, comment, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        annotation.id,
+        annotation.artifactId,
+        annotation.author,
+        JSON.stringify(annotation.anchor),
+        annotation.comment,
+        annotation.createdAt
+      )
+    return annotation
+  }
+
+  // --- Mailbox ---
+
+  sendMail(input: {
+    runId: string
+    from: string
+    to: string
+    subject?: string
+    body?: unknown
+  }): MailMessage {
+    this.getRun(input.runId)
+    const now = new Date().toISOString()
+    const message: MailMessage = {
+      id: `mail_${randomUUID().slice(0, 12)}`,
+      runId: input.runId,
+      from: input.from,
+      to: input.to,
+      ...(input.subject !== undefined ? { subject: input.subject } : {}),
+      body: input.body ?? null,
+      createdAt: now
+    }
+    this.db
+      .prepare(
+        `INSERT INTO mailbox_messages (id, run_id, sender, recipient, subject, body_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        message.id,
+        message.runId,
+        message.from,
+        message.to,
+        message.subject ?? null,
+        JSON.stringify(message.body),
+        message.createdAt
+      )
+    return message
+  }
+
+  listMail(runId: string, to?: string): MailMessage[] {
+    const rows = (
+      to
+        ? this.db
+            .prepare(
+              `SELECT * FROM mailbox_messages WHERE run_id = ? AND recipient = ? ORDER BY created_at ASC`
+            )
+            .all(runId, to)
+        : this.db
+            .prepare(`SELECT * FROM mailbox_messages WHERE run_id = ? ORDER BY created_at ASC`)
+            .all(runId)
+    ) as Record<string, unknown>[]
+    return rows.map((row) => ({
+      id: String(row.id),
+      runId: String(row.run_id),
+      from: String(row.sender),
+      to: String(row.recipient),
+      ...(row.subject !== null ? { subject: String(row.subject) } : {}),
+      body: JSON.parse(String(row.body_json)),
+      createdAt: String(row.created_at)
+    }))
+  }
+
+  // --- Private Helpers ---
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        title TEXT,
+        status TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        title TEXT,
+        executor_kind TEXT NOT NULL,
+        depends_on_json TEXT NOT NULL,
+        target_json TEXT,
+        input_json TEXT NOT NULL,
+        gate_meta_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        assigned_node_id TEXT,
+        current_dispatch_id TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 0,
+        summary TEXT,
+        output_json TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, task_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS dispatches (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS gates (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        feedback TEXT,
+        resolved_by TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        uri TEXT NOT NULL,
+        size_bytes INTEGER,
+        sha256 TEXT,
+        parent_artifact_id TEXT,
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS artifact_annotations (
+        id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        author TEXT NOT NULL,
+        anchor_json TEXT NOT NULL,
+        comment TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mailbox_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        sender TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        subject TEXT,
+        body_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        run_id TEXT,
+        workspace_id TEXT,
+        payload_json TEXT NOT NULL
+      );
+    `)
+  }
+
+  private mapWorkspace(row: Record<string, unknown>): Workspace {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      domain: String(row.domain),
+      nodeId: String(row.node_id),
+      rootPath: String(row.root_path),
+      metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    }
+  }
+
+  private mapTask(row: Record<string, unknown>): TaskRecord {
+    return {
+      runId: String(row.run_id),
+      taskId: String(row.task_id),
+      ...(row.title !== null ? { title: String(row.title) } : {}),
+      executorKind: String(row.executor_kind),
+      dependsOn: JSON.parse(String(row.depends_on_json)) as string[],
+      ...(row.target_json !== null
+        ? { target: JSON.parse(String(row.target_json)) as TaskRecord['target'] }
+        : {}),
+      input: JSON.parse(String(row.input_json)) as Record<string, unknown>,
+      status: String(row.status) as TaskStatus,
+      assignedNodeId: row.assigned_node_id !== null ? String(row.assigned_node_id) : null,
+      currentDispatchId: row.current_dispatch_id !== null ? String(row.current_dispatch_id) : null,
+      attempts: Number(row.attempts),
+      maxRetries: Number(row.max_retries),
+      summary: row.summary !== null ? String(row.summary) : null,
+      ...(row.output_json !== null ? { output: JSON.parse(String(row.output_json)) } : {}),
+      error: row.error !== null ? String(row.error) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    }
+  }
+
+  private mapGate(row: Record<string, unknown>): GateRecord {
+    return {
+      id: String(row.id),
+      runId: String(row.run_id),
+      taskId: String(row.task_id),
+      phase: String(row.phase) as 'before' | 'after',
+      prompt: String(row.prompt),
+      status: String(row.status) as GateStatus,
+      feedback: row.feedback !== null ? String(row.feedback) : null,
+      resolvedBy: row.resolved_by !== null ? String(row.resolved_by) : null,
+      createdAt: String(row.created_at),
+      resolvedAt: row.resolved_at !== null ? String(row.resolved_at) : null
+    }
+  }
+
+  private mapArtifact(row: Record<string, unknown>): Artifact {
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id),
+      runId: String(row.run_id),
+      taskId: String(row.task_id),
+      dispatchId: String(row.dispatch_id),
+      kind: String(row.kind),
+      mimeType: String(row.mime_type),
+      uri: String(row.uri),
+      ...(row.size_bytes !== null ? { sizeBytes: Number(row.size_bytes) } : {}),
+      ...(row.sha256 !== null ? { sha256: String(row.sha256) } : {}),
+      ...(row.parent_artifact_id !== null
+        ? { parentArtifactId: String(row.parent_artifact_id) }
+        : {}),
+      metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+      createdAt: String(row.created_at)
+    }
+  }
+
+  private mapAnnotation(row: Record<string, unknown>): ArtifactAnnotation {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      author: String(row.author),
+      anchor: JSON.parse(String(row.anchor_json)) as ArtifactAnchor,
+      comment: String(row.comment),
+      createdAt: String(row.created_at)
+    }
+  }
+}

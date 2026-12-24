@@ -1,0 +1,414 @@
+import { join } from 'node:path'
+import {
+  RPC_PROTOCOL_VERSION,
+  type Artifact,
+  type NodeInfo,
+  type TrussPlugin,
+  type WorkerEvent,
+  type WorkerExecutor,
+  type WorkerHandle
+} from '@truss/protocol'
+import {
+  TrussRpcError,
+  TrussRpcServer,
+  type RpcHandlerMap,
+  type TrussRpcServerOptions
+} from '@truss/transport'
+import {
+  TrussOrchestrator,
+  TrussStore,
+  type DispatchRunner,
+  type DispatchStartParams
+} from '@truss/orchestrator'
+import { FederationManager } from './federation.js'
+import { loadOrCreateNodeIdentity, type NodeIdentity } from './identity.js'
+
+export interface TrussRuntimeOptions {
+  name: string
+  /** Directory for identity.json and truss.sqlite. Omit or pass ':memory:' for ephemeral mode. */
+  dataDir?: string
+  capabilities?: readonly string[]
+  plugins?: readonly TrussPlugin[]
+}
+
+export class TrussRuntime {
+  readonly identity: NodeIdentity
+  readonly name: string
+  readonly capabilities: readonly string[]
+  readonly store: TrussStore
+  readonly orchestrator: TrussOrchestrator
+  readonly federation: FederationManager
+
+  private readonly startedAt = new Date().toISOString()
+  private readonly executors = new Map<string, WorkerExecutor>()
+  private readonly plugins: TrussPlugin[] = []
+  private readonly hostedDispatches = new Map<string, WorkerHandle>()
+  private server: TrussRpcServer | null = null
+
+  constructor(options: TrussRuntimeOptions) {
+    this.name = options.name
+    this.capabilities = [...(options.capabilities ?? [])]
+    this.identity = loadOrCreateNodeIdentity(options.dataDir)
+
+    const dbPath =
+      options.dataDir && options.dataDir !== ':memory:'
+        ? join(options.dataDir, 'truss.sqlite')
+        : ':memory:'
+    this.store = new TrussStore(dbPath)
+
+    this.federation = new FederationManager({
+      onPeerConnected: (peer) => {
+        this.store.appendEvent({ type: 'peer.connected', peer })
+      },
+      onPeerDisconnected: (nodeId) => {
+        this.store.appendEvent({ type: 'peer.disconnected', nodeId })
+      }
+    })
+
+    const runner: DispatchRunner = {
+      startDispatch: (params, onEvent) => this.dispatchTask(params, onEvent)
+    }
+
+    this.orchestrator = new TrussOrchestrator(this.store, runner, {
+      onArtifactCreated: async (artifact: Artifact) => {
+        for (const plugin of this.plugins) {
+          await plugin.hooks?.afterArtifact?.(artifact)
+        }
+      }
+    })
+
+    for (const plugin of options.plugins ?? []) {
+      this.registerPlugin(plugin)
+    }
+  }
+
+  registerExecutor(executor: WorkerExecutor): void {
+    this.executors.set(executor.kind, executor)
+  }
+
+  registerPlugin(plugin: TrussPlugin): void {
+    this.plugins.push(plugin)
+    for (const executor of plugin.executors ?? []) {
+      this.registerExecutor(executor)
+    }
+  }
+
+  getNodeInfo(): NodeInfo {
+    return {
+      nodeId: this.identity.nodeId,
+      name: this.name,
+      fingerprint: this.identity.fingerprint,
+      protocolVersion: RPC_PROTOCOL_VERSION,
+      capabilities: [...this.capabilities],
+      executors: [...this.executors.keys()].sort(),
+      startedAt: this.startedAt
+    }
+  }
+
+  createRpcHandlers(): RpcHandlerMap {
+    return {
+      'node.info': () => this.getNodeInfo(),
+      'node.peers.connect': (params) => this.federation.connectPeer(params),
+      'node.peers.disconnect': async (params) => ({
+        disconnected: await this.federation.disconnectPeer(params.nodeId)
+      }),
+      'node.peers.list': () => ({ peers: this.federation.listPeers() }),
+
+      'workspace.create': (params) =>
+        this.store.createWorkspace({
+          name: params.name,
+          domain: params.domain,
+          nodeId: this.identity.nodeId,
+          rootPath: params.rootPath,
+          metadata: params.metadata
+        }),
+      'workspace.get': (params) => this.store.getWorkspace(params.workspaceId),
+      'workspace.list': (params) => ({ workspaces: this.store.listWorkspaces(params.domain) }),
+      'workspace.delete': (params) => ({ deleted: this.store.deleteWorkspace(params.workspaceId) }),
+
+      'run.create': (params) => this.orchestrator.createAndStartRun(params),
+      'run.get': (params) => this.store.getRun(params.runId),
+      'run.list': (params) => ({ runs: this.store.listRuns(params.workspaceId) }),
+      'run.cancel': (params) => this.orchestrator.cancelRun(params.runId, params.reason),
+
+      'task.get': (params) => this.store.getTask(params.runId, params.taskId),
+      'task.sendInput': (params) =>
+        this.orchestrator.sendTaskInput(params.runId, params.taskId, {
+          text: params.text,
+          data: params.data,
+          replyToQuestionId: params.replyToQuestionId
+        }),
+
+      'gate.list': (params) => ({ gates: this.store.listGates(params) }),
+      'gate.resolve': (params) => this.orchestrator.resolveGate(params),
+
+      'artifact.list': (params) => ({ artifacts: this.store.listArtifacts(params) }),
+      'artifact.get': (params) => this.store.getArtifact(params.artifactId),
+      'artifact.annotate': (params) => {
+        const annotation = this.store.addAnnotation(params)
+        const { artifact } = this.store.getArtifact(params.artifactId)
+        this.store.appendEvent(
+          { type: 'artifact.annotated', annotation },
+          { runId: artifact.runId, workspaceId: artifact.workspaceId }
+        )
+        return annotation
+      },
+
+      'mailbox.send': (params) => {
+        const message = this.store.sendMail(params)
+        const run = this.store.getRun(params.runId)
+        this.store.appendEvent(
+          { type: 'mailbox.message', message },
+          { runId: run.id, workspaceId: run.workspaceId }
+        )
+        return message
+      },
+      'mailbox.list': (params) => ({ messages: this.store.listMail(params.runId, params.to) }),
+
+      'events.subscribe': async (params, emit, ctx) => {
+        const matchesFilter = (envelope: ReturnType<TrussStore['listEvents']>[number]): boolean => {
+          const ev = envelope.event
+          if (params.runId) {
+            const evRunId =
+              'runId' in ev
+                ? ev.runId
+                : 'gate' in ev
+                  ? ev.gate.runId
+                  : 'artifact' in ev
+                    ? ev.artifact.runId
+                    : 'message' in ev
+                      ? ev.message.runId
+                      : undefined
+            if (evRunId !== params.runId) return false
+          }
+          if (params.workspaceId) {
+            const evWsId =
+              'workspaceId' in ev
+                ? ev.workspaceId
+                : 'artifact' in ev
+                  ? ev.artifact.workspaceId
+                  : undefined
+            if (evWsId !== params.workspaceId) return false
+          }
+          return true
+        }
+
+        let lastSentSeq = params.afterSeq ?? 0
+        if (params.afterSeq !== undefined) {
+          for (const past of this.store.listEvents({
+            afterSeq: params.afterSeq,
+            runId: params.runId,
+            workspaceId: params.workspaceId
+          })) {
+            emit(past)
+            lastSentSeq = Math.max(lastSentSeq, past.seq)
+          }
+        }
+
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) {
+            resolve()
+            return
+          }
+          const unsubscribe = this.store.onEvent((envelope) => {
+            if (envelope.seq <= lastSentSeq) return
+            if (matchesFilter(envelope)) {
+              lastSentSeq = envelope.seq
+              emit(envelope)
+            }
+          })
+          ctx.signal.addEventListener(
+            'abort',
+            () => {
+              unsubscribe()
+              resolve()
+            },
+            { once: true }
+          )
+        })
+      },
+
+      'federation.dispatch': async (params, emit, ctx) => {
+        const executor = this.executors.get(params.executorKind)
+        if (!executor) {
+          throw new TrussRpcError(
+            'NOT_FOUND',
+            `Executor "${params.executorKind}" is not registered on node "${this.name}"`
+          )
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          let settled = false
+          const finish = (err?: Error): void => {
+            if (settled) return
+            settled = true
+            this.hostedDispatches.delete(params.dispatchId)
+            if (err) reject(err)
+            else resolve()
+          }
+
+          void executor
+            .start({
+              runId: params.runId,
+              taskId: params.taskId,
+              dispatchId: params.dispatchId,
+              nodeId: this.identity.nodeId,
+              workspace: params.workspace,
+              input: params.input,
+              upstreamArtifacts: params.upstreamArtifacts,
+              signal: ctx.signal,
+              emit: (workerEvent) => {
+                emit(workerEvent)
+                if (workerEvent.type === 'completed' || workerEvent.type === 'failed') {
+                  finish()
+                }
+              }
+            })
+            .then((handle) => {
+              if (settled) {
+                void handle.cancel('Dispatch already finished')
+                return
+              }
+              this.hostedDispatches.set(params.dispatchId, handle)
+              ctx.signal.addEventListener(
+                'abort',
+                () => {
+                  void handle.cancel('Remote caller disconnected').finally(() => finish())
+                },
+                { once: true }
+              )
+            })
+            .catch((err) => finish(err instanceof Error ? err : new Error(String(err))))
+        })
+      },
+
+      'federation.sendInput': async (params) => {
+        const handle = this.hostedDispatches.get(params.dispatchId)
+        if (!handle || !handle.sendInput) {
+          throw new TrussRpcError(
+            'NOT_FOUND',
+            `Hosted dispatch not found or does not accept input: ${params.dispatchId}`
+          )
+        }
+        await handle.sendInput({
+          text: params.text,
+          data: params.data,
+          replyToQuestionId: params.replyToQuestionId
+        })
+        return { delivered: true }
+      },
+
+      'federation.cancel': async (params) => {
+        const handle = this.hostedDispatches.get(params.dispatchId)
+        if (!handle) return { cancelled: false }
+        this.hostedDispatches.delete(params.dispatchId)
+        await handle.cancel(params.reason)
+        return { cancelled: true }
+      }
+    }
+  }
+
+  async listen(options: Omit<TrussRpcServerOptions, 'handlers'>): Promise<TrussRpcServer> {
+    if (this.server) {
+      throw new TrussRpcError('CONFLICT', 'Runtime RPC server is already listening')
+    }
+    const server = new TrussRpcServer({
+      ...options,
+      handlers: this.createRpcHandlers()
+    })
+    await server.start()
+    this.server = server
+    return server
+  }
+
+  async close(): Promise<void> {
+    await this.orchestrator.close()
+    const hosted = [...this.hostedDispatches.values()]
+    this.hostedDispatches.clear()
+    await Promise.allSettled(hosted.map((h) => h.cancel('Runtime shutting down')))
+    await this.federation.closeAll()
+    if (this.server) {
+      const server = this.server
+      this.server = null
+      await server.stop()
+    }
+    this.store.close()
+  }
+
+  private async dispatchTask(
+    params: DispatchStartParams,
+    onEvent: (event: WorkerEvent, nodeId: string) => void
+  ): Promise<{ nodeId: string; handle: WorkerHandle }> {
+    for (const plugin of this.plugins) {
+      await plugin.hooks?.beforeDispatch?.({
+        runId: params.runId,
+        taskId: params.taskId,
+        dispatchId: params.dispatchId,
+        executorKind: params.executorKind,
+        input: params.input
+      })
+    }
+
+    const explicitTarget = params.target?.node
+    const wantsLocal =
+      explicitTarget === 'local' ||
+      explicitTarget === this.identity.nodeId ||
+      explicitTarget === this.name
+
+    // 1. Explicit remote peer target.
+    if (explicitTarget && !wantsLocal) {
+      const peer = this.federation.resolvePeer(params.executorKind, params.target)
+      if (!peer) {
+        throw new TrussRpcError('PEER_UNAVAILABLE', `Target node unavailable: ${explicitTarget}`)
+      }
+      return await this.federation.dispatchOnPeer(peer, params, onEvent)
+    }
+
+    // 2. Check if local node satisfies executor + required capabilities.
+    const localExecutor = this.executors.get(params.executorKind)
+    const requiredCaps = [
+      ...(params.target?.requiredCapabilities ?? []),
+      ...(localExecutor?.requiredCapabilities ?? [])
+    ]
+    const localMatchesCaps = requiredCaps.every((cap) => this.capabilities.includes(cap))
+
+    if (localExecutor && localMatchesCaps) {
+      const controller = new AbortController()
+      const handle = await localExecutor.start({
+        runId: params.runId,
+        taskId: params.taskId,
+        dispatchId: params.dispatchId,
+        nodeId: this.identity.nodeId,
+        workspace: params.workspace,
+        input: params.input,
+        upstreamArtifacts: params.upstreamArtifacts,
+        signal: controller.signal,
+        emit: (event) => onEvent(event, this.identity.nodeId)
+      })
+      return {
+        nodeId: this.identity.nodeId,
+        handle: {
+          dispatchId: handle.dispatchId,
+          sendInput: handle.sendInput,
+          cancel: async (reason) => {
+            controller.abort()
+            await handle.cancel(reason)
+          }
+        }
+      }
+    }
+
+    // 3. Fallback to any connected peer that satisfies executor + capabilities.
+    if (!wantsLocal) {
+      const peer = this.federation.resolvePeer(params.executorKind, params.target)
+      if (peer) {
+        return await this.federation.dispatchOnPeer(peer, params, onEvent)
+      }
+    }
+
+    throw new TrussRpcError(
+      'PEER_UNAVAILABLE',
+      `No local or peer node can run executor "${params.executorKind}" with capabilities [${requiredCaps.join(', ')}]`
+    )
+  }
+}

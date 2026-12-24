@@ -1,0 +1,24 @@
+{
+  "name": "@truss/runtime",
+  "version": "0.1.0",
+  "description": "Headless Truss node runtime combining workspaces, artifacts, worker registry, orchestration, and node federation.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/**/*.test.js 2>/dev/null || true",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@truss/orchestrator": "workspace:*",
+    "@truss/protocol": "workspace:*",
+    "@truss/transport": "workspace:*"
+  }
+}

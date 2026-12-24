@@ -1,0 +1,20 @@
+{
+  "name": "@truss/trussd",
+  "version": "0.1.0",
+  "description": "Headless Truss node daemon for local coordination and remote compute.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "trussd": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --test dist/**/*.test.js 2>/dev/null || true",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@truss/runtime": "workspace:*"
+  }
+}

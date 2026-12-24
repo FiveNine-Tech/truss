@@ -1,0 +1,13 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/protocol" },
+    { "path": "packages/transport" },
+    { "path": "packages/orchestrator" },
+    { "path": "packages/runtime" },
+    { "path": "packages/sdk" },
+    { "path": "apps/trussd" },
+    { "path": "apps/truss-cli" },
+    { "path": "examples/mock-federation" }
+  ]
+}
