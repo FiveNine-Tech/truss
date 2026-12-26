@@ -149,6 +149,25 @@ loopback, synthetic tokens, synthetic sample data and mock workers:
   before any path was consumed; the synthetic source backup stayed unchanged and
   no root path or pre-existing directory was touched.
 
+**Later local rerun (candidate pairings and actual `5c15116` v1 database).** On
+loopback with installed local archives, the four `a3f4f6f`/`b0b3e34`
+SDK/daemon pairings and their retained schema 2 backup/restore checks passed as
+recorded in
+[compatibility.md](compatibility.md#tested-local-candidate-pairings-m4).
+Separately, an installed `5c15116` daemon generated a real schema version 1
+database (no `run_submissions`); candidate `a3f4f6f` migrated a fresh copy to
+schema version 2, preserving the baseline runs, tasks, open gate, artifacts,
+annotations and 24 events. Synthetic gate approval (events 25–36, one new
+artifact), keyed `run.submit` and replay, and repeated startup all succeeded,
+with restart adding no events or dispatches. Starting `5c15116` on a fresh copy
+of the migrated schema 2 directory exited 1 with no readiness output and left
+schema version and SQLite bytes unchanged. Starting `5c15116` on a fresh copy
+of the untouched original v1 backup kept schema 1 and the 24-event baseline;
+the candidate approval feedback, keyed run, candidate artifact and events above
+24 were absent because the original backup predates the switch. The old build
+then approved the restored gate (events 25–36, still schema 1), and the
+original backup remained unchanged.
+
 ## Backup and restore procedure
 
 Use placeholder paths and a synthetic token; these commands apply only to
