@@ -27,8 +27,10 @@ The script cleans and builds the repository, packs the five library archives
 (`protocol`, `transport`, `orchestrator`, `runtime`, `sdk`), installs them and
 the strict TypeScript compiler in a temporary directory outside the repository,
 and compiles the example there. It verifies the installed packages against the
-built core files, runs rejection, cancellation and malformed CSV scenarios with
-zero exports, then runs 20 consecutive happy paths on one runner, each with a
+built core files, checks the exact safe integer total boundary, rejects CSV,
+revision and misreported JSON totals above `Number.MAX_SAFE_INTEGER` without
+export, runs rejection, cancellation and malformed CSV scenarios with zero
+exports, then runs 20 consecutive happy paths on one runner, each with a
 10-second timeout excluding installation. Every completed scenario emits one
 structured receipt only after its assertions, host shutdown and temporary
 directory cleanup succeed; the parent validates the scenario, run ID, terminal

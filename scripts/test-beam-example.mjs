@@ -52,6 +52,27 @@ const expectedByScenario = {
     attempts: { validate: 1, export: 0 },
     validateStarts: 1,
     exportStarts: 0
+  },
+  limit: {
+    terminalStatus: 'succeeded',
+    taskStatuses: { validate: 'succeeded', export: 'succeeded' },
+    attempts: { validate: 1, export: 1 },
+    validateStarts: 1,
+    exportStarts: 1
+  },
+  'overflow-csv': {
+    terminalStatus: 'failed',
+    taskStatuses: { validate: 'failed', export: 'cancelled' },
+    attempts: { validate: 1, export: 0 },
+    validateStarts: 1,
+    exportStarts: 0
+  },
+  'revision-overflow': {
+    terminalStatus: 'failed',
+    taskStatuses: { validate: 'failed', export: 'cancelled' },
+    attempts: { validate: 2, export: 0 },
+    validateStarts: 2,
+    exportStarts: 0
   }
 }
 const seenRunIds = new Set()
@@ -220,6 +241,135 @@ function compileExample() {
   const hostSource = readFileSync(join(dir, 'src/host.ts'), 'utf8')
   assert(!hostSource.includes('createMockWorkersPlugin'), 'Trusted host must not register mock workers')
   assert(!hostSource.includes('--mock-workers'), 'Trusted host must not expose mock workers')
+}
+
+function precisionTests() {
+  const checkScript = `import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import {
+  applyRevision,
+  buildPartsPayload,
+  parsePartsCsv,
+  parseRevisionFeedback,
+  sha256Hex,
+  validatePartsPayload
+} from './dist/domain.js'
+import { createBeamPlugin } from './dist/workers.js'
+
+const maxSafe = Number.MAX_SAFE_INTEGER
+const errorPattern = /totalQuantity exceeds Number\\.MAX_SAFE_INTEGER/
+const baseCsv = readFileSync(join(import.meta.dirname, 'fixtures', 'parts-list.csv'), 'utf8')
+const safeLimitCsv = readFileSync(join(import.meta.dirname, 'fixtures', 'safe-limit.csv'), 'utf8')
+const overflowCsv = readFileSync(join(import.meta.dirname, 'fixtures', 'overflow-csv.csv'), 'utf8')
+
+const safePayload = buildPartsPayload(parsePartsCsv(safeLimitCsv))
+assert.equal(safePayload.totalQuantity, maxSafe)
+assert.equal(validatePartsPayload(safePayload).totalQuantity, maxSafe)
+
+assert.throws(() => parsePartsCsv(overflowCsv), errorPattern)
+const base = buildPartsPayload(parsePartsCsv(baseCsv))
+assert.throws(
+  () => applyRevision(base.parts, parseRevisionFeedback('part A-300 quantity=' + maxSafe)),
+  errorPattern
+)
+
+const misreportedBytes = readFileSync(join(import.meta.dirname, 'fixtures', 'misreported.json'))
+const misreported = JSON.parse(misreportedBytes.toString('utf8'))
+assert.equal(
+  misreported.parts.every((part) => Number.isSafeInteger(part.quantity) && part.quantity > 0),
+  true
+)
+assert.equal(
+  misreported.totalQuantity,
+  misreported.parts.reduce((sum, part) => sum + part.quantity, 0)
+)
+assert.throws(() => validatePartsPayload(misreported), errorPattern)
+
+const root = join(import.meta.dirname, 'precision-workspace')
+const artifactPath = join(root, '.beam', 'artifacts', 'validate', 'crafted.json')
+mkdirSync(join(root, '.beam', 'artifacts', 'validate'), { recursive: true })
+writeFileSync(artifactPath, misreportedBytes, { mode: 0o444 })
+const now = new Date().toISOString()
+const artifact = {
+  id: 'art_crafted',
+  workspaceId: 'ws_precision',
+  runId: 'run_precision',
+  taskId: 'validate',
+  dispatchId: 'dsp_crafted',
+  createdAt: now,
+  kind: 'beam.parts-list',
+  mimeType: 'application/json',
+  uri: pathToFileURL(artifactPath).href,
+  sizeBytes: misreportedBytes.byteLength,
+  sha256: sha256Hex(misreportedBytes),
+  metadata: {}
+}
+const workspace = {
+  id: 'ws_precision',
+  name: 'precision',
+  domain: 'beam',
+  nodeId: 'node_precision',
+  rootPath: root,
+  metadata: {},
+  createdAt: now,
+  updatedAt: now
+}
+const plugin = createBeamPlugin()
+const exporter = plugin.executors.find((executor) => executor.kind === 'beam.export')
+assert(exporter)
+const events = []
+let settled
+const failed = new Promise((resolve) => {
+  settled = resolve
+})
+await exporter.start({
+  runId: 'run_precision',
+  taskId: 'export',
+  dispatchId: 'dsp_export',
+  nodeId: 'node_precision',
+  workspace,
+  input: {},
+  upstreamArtifacts: [artifact],
+  signal: new AbortController().signal,
+  emit(event) {
+    events.push(event)
+    if (event.type === 'failed' || event.type === 'completed') settled(event)
+  }
+})
+const event = await Promise.race([
+  failed,
+  delay(2000).then(() => {
+    throw new Error('Beam export worker did not settle')
+  })
+])
+assert.equal(event.type, 'failed')
+assert.equal(event.code, 'EXPORT_INTEGRITY')
+assert.match(event.message, errorPattern)
+assert.equal(events.some((item) => item.type === 'artifact'), false)
+const exportsDir = join(root, '.beam', 'exports')
+assert.equal(!existsSync(exportsDir) || readdirSync(exportsDir).length === 0, true)
+await delay(0)
+assert.equal(plugin.activeHandleCount(), 0)
+console.log('Beam precision regressions passed: safe limit accepted, CSV overflow, revision overflow and misreported JSON rejected without export')
+`
+  writeFileSync(join(dir, 'precision-check.mjs'), checkScript)
+  const result = spawnSync(process.execPath, ['precision-check.mjs'], {
+    cwd: dir,
+    env,
+    timeout: 10_000,
+    encoding: 'utf8',
+    killSignal: 'SIGKILL'
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0) {
+    console.error(result.stdout ?? '')
+    console.error(result.stderr ?? '')
+    throw new Error('Beam precision regressions failed')
+  }
+  process.stdout.write(result.stdout)
 }
 
 function runChild(command, args, timeoutMs) {
@@ -509,14 +659,18 @@ async function main() {
   console.log('Compiling the strict TypeScript Beam client and trusted host')
   compileExample()
   await regressionTests()
+  precisionTests()
 
   const counts = new Map([
     ['happy', 0],
     ['reject', 0],
     ['cancel', 0],
-    ['malformed', 0]
+    ['malformed', 0],
+    ['limit', 0],
+    ['overflow-csv', 0],
+    ['revision-overflow', 0]
   ])
-  for (const scenario of ['reject', 'cancel', 'malformed']) {
+  for (const scenario of ['reject', 'cancel', 'malformed', 'overflow-csv', 'revision-overflow']) {
     const { receipt, elapsed } = await runScenario(scenario, 10_000)
     assert(elapsed <= 10_000, `Beam ${scenario} exceeded the 10-second limit: ${elapsed} ms`)
     counts.set(scenario, counts.get(scenario) + 1)
@@ -524,6 +678,13 @@ async function main() {
       `Beam ${scenario} scenario passed with zero exports (run ${receipt.runId}, ${Math.round(elapsed)} ms)`
     )
   }
+
+  const limit = await runScenario('limit', 10_000)
+  assert(limit.elapsed <= 10_000, `Beam limit exceeded the 10-second limit: ${limit.elapsed} ms`)
+  counts.set('limit', counts.get('limit') + 1)
+  console.log(
+    `Beam exact safe limit scenario passed with one export (run ${limit.receipt.runId}, ${Math.round(limit.elapsed)} ms)`
+  )
 
   const times = []
   for (let index = 1; index <= 20; index += 1) {
@@ -535,15 +696,16 @@ async function main() {
       `Beam happy path ${index}/20: ${Math.round(elapsed)} ms (run ${receipt.runId})`
     )
   }
-  for (const scenario of ['reject', 'cancel', 'malformed']) {
+  for (const scenario of ['reject', 'cancel', 'malformed', 'overflow-csv', 'revision-overflow']) {
     assert.equal(counts.get(scenario), 1, `Beam ${scenario} receipt count was not 1`)
   }
+  assert.equal(counts.get('limit'), 1, 'Beam limit receipt count was not 1')
   assert.equal(counts.get('happy'), 20, 'Beam happy receipt count was not 20')
   assertScenarioCleanup()
   cleanupInstallDir()
   assert.equal(existsSync(dir), false, 'Install directory cleanup failed')
   console.log(
-    `Beam example passed: 20/20 happy paths (max ${Math.round(Math.max(...times))} ms); rejection, cancellation and malformed CSV exported nothing.`
+    `Beam example passed: 20/20 happy paths (max ${Math.round(Math.max(...times))} ms); exact safe limit exported once; rejection, cancellation, malformed CSV, overflow CSV and overflow revision exported nothing.`
   )
 }
 

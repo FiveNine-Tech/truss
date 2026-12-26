@@ -18,6 +18,8 @@ import {
 
 const fixturePath = fileURLToPath(new URL('../fixtures/parts-list.csv', import.meta.url))
 const malformedFixturePath = fileURLToPath(new URL('../fixtures/malformed.csv', import.meta.url))
+const safeLimitFixturePath = fileURLToPath(new URL('../fixtures/safe-limit.csv', import.meta.url))
+const overflowCsvFixturePath = fileURLToPath(new URL('../fixtures/overflow-csv.csv', import.meta.url))
 const hostEntry = fileURLToPath(new URL('./host.js', import.meta.url))
 
 interface HostReady {
@@ -51,7 +53,14 @@ interface StartRecord {
   ts: number
 }
 
-type ScenarioName = 'happy' | 'reject' | 'cancel' | 'malformed'
+type ScenarioName =
+  | 'happy'
+  | 'reject'
+  | 'cancel'
+  | 'malformed'
+  | 'limit'
+  | 'overflow-csv'
+  | 'revision-overflow'
 
 interface ScenarioReceipt {
   kind: 'beam.parts-review.receipt'
@@ -68,7 +77,15 @@ interface ScenarioReceipt {
 }
 
 const RECEIPT_KIND = 'beam.parts-review.receipt' as const
-const ALL_SCENARIOS: readonly ScenarioName[] = ['happy', 'reject', 'cancel', 'malformed']
+const ALL_SCENARIOS: readonly ScenarioName[] = [
+  'happy',
+  'reject',
+  'cancel',
+  'malformed',
+  'limit',
+  'overflow-csv',
+  'revision-overflow'
+]
 
 function startHost(dataDir: string, token: string): Promise<HostProcess> {
   const child = spawn(
@@ -375,6 +392,19 @@ function expectedPartsList(pivotQuantity: number): PartsListPayload {
       { part: 'A-400', description: 'Retaining ring', material: 'Spring steel', quantity: 8 }
     ],
     totalQuantity: 2 + 4 + pivotQuantity + 8
+  }
+}
+
+function expectedSafeLimitPayload(): PartsListPayload {
+  return {
+    schema: 'beam.parts-list.v1',
+    parts: [
+      { part: 'A-100', description: 'Base plate', material: 'Aluminum 6061-T6', quantity: 9007199254740000 },
+      { part: 'A-200', description: 'Clevis bracket', material: 'Steel 1018', quantity: 900 },
+      { part: 'A-300', description: 'Pivot pin', material: 'Stainless 304', quantity: 90 },
+      { part: 'A-400', description: 'Retaining ring', material: 'Spring steel', quantity: 1 }
+    ],
+    totalQuantity: Number.MAX_SAFE_INTEGER
   }
 }
 
@@ -807,6 +837,229 @@ async function malformedPath(challenge: string | null): Promise<ScenarioReceipt>
   }
 }
 
+async function safeLimitPath(challenge: string | null): Promise<ScenarioReceipt> {
+  const root = makeTempRoot()
+  const workspaceDir = await createWorkspaceDir(root, safeLimitFixturePath)
+  const dataDir = join(root, 'data')
+  const token = `beam-limit-${Date.now()}`
+  let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let limitRunId = ''
+  try {
+    host = await startHost(dataDir, token)
+    assertBeamHost(host, token)
+    const client = await BeamClient.connect({ endpoint: host.ready.wsUrl, token })
+    try {
+      const workspace = await client.createWorkspace(workspaceDir)
+      const run = await client.submitPartsList(workspace.id, 'parts-list.csv')
+      const events = new RunEvents(client, run.id, 0)
+      const gateEvent = await events.waitFor(
+        (envelope) =>
+          envelope.event.type === 'gate.opened' &&
+          envelope.event.gate.taskId === 'validate' &&
+          envelope.event.gate.phase === 'after'
+      )
+      assert.equal(gateEvent.event.type, 'gate.opened')
+      const gateId = gateEvent.event.type === 'gate.opened' ? gateEvent.event.gate.id : ''
+      const openGates = await client.openGates(run.id)
+      assert.equal(openGates.length, 1)
+      assert.equal(openGates[0]!.id, gateId)
+
+      const artifacts = await client.listArtifacts(run.id)
+      const validateArtifacts = artifactByTask(artifacts, 'validate')
+      assert.equal(validateArtifacts.length, 1)
+      const v1 = validateArtifacts[0]!
+      const v1Data = readArtifactBytes(workspaceDir, v1)
+      assert.deepEqual(v1Data.json, expectedSafeLimitPayload())
+      assert.equal(v1Data.json.totalQuantity, Number.MAX_SAFE_INTEGER)
+      assert.equal(countStarts(workspaceDir, 'export'), 0)
+
+      events.stopAt(
+        (envelope) =>
+          envelope.event.type === 'run.status' && envelope.event.status === 'succeeded'
+      )
+      const approved = await client.approveGate(gateId, 'Approved exact safe-limit parts list')
+      assert.equal(approved.status, 'approved')
+      await events.done
+
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'succeeded')
+      assert.deepEqual(
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        [
+          ['validate', 'succeeded', 1],
+          ['export', 'succeeded', 1]
+        ]
+      )
+      assert.equal(countStarts(workspaceDir, 'validate'), 1)
+      assert.equal(countStarts(workspaceDir, 'export'), 1)
+
+      const finalArtifacts = await client.listArtifacts(run.id)
+      const exports = artifactByTask(finalArtifacts, 'export')
+      assert.equal(exports.length, 1)
+      const exported = exports[0]!
+      assert.equal(exported.parentArtifactId, v1.id)
+      assert.equal(exported.metadata.approvedArtifactId, v1.id)
+      const expectedBytes = Buffer.from(serializePartsList(expectedSafeLimitPayload()), 'utf8')
+      const exportedData = readArtifactBytes(workspaceDir, exported)
+      assert.deepEqual(exportedData.bytes, expectedBytes)
+      assert.equal(exportedData.json.totalQuantity, Number.MAX_SAFE_INTEGER)
+      assert.equal(exported.sha256, sha256Hex(expectedBytes))
+      await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      limitRunId = run.id
+    } finally {
+      await client.close()
+    }
+    const shutdown = await stopHost(host, dataDir, 'safe-limit')
+    if (!finalRun) throw new Error('Safe-limit path did not read the final run')
+    return buildReceipt('limit', limitRunId, finalRun, workspaceDir, shutdown.activeHandles, challenge)
+  } finally {
+    await killHost(host)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function overflowCsvPath(challenge: string | null): Promise<ScenarioReceipt> {
+  const root = makeTempRoot()
+  const workspaceDir = await createWorkspaceDir(root, overflowCsvFixturePath)
+  const dataDir = join(root, 'data')
+  const token = `beam-overflow-${Date.now()}`
+  let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let overflowRunId = ''
+  try {
+    host = await startHost(dataDir, token)
+    assertBeamHost(host, token)
+    const client = await BeamClient.connect({ endpoint: host.ready.wsUrl, token })
+    try {
+      const workspace = await client.createWorkspace(workspaceDir)
+      const run = await client.submitPartsList(workspace.id, 'parts-list.csv')
+      const events = new RunEvents(client, run.id, 0)
+      events.stopAt(
+        (envelope) =>
+          envelope.event.type === 'run.status' && envelope.event.status === 'failed'
+      )
+      await events.waitFor(
+        (envelope) =>
+          envelope.event.type === 'run.status' && envelope.event.status === 'failed'
+      )
+      await events.done
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'failed')
+      assert.deepEqual(
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        [
+          ['validate', 'failed', 1],
+          ['export', 'cancelled', 0]
+        ]
+      )
+      assert.match(currentRun.tasks[0]!.error ?? '', /INVALID_PARTS_CSV/)
+      assert.match(currentRun.tasks[0]!.error ?? '', /Number\.MAX_SAFE_INTEGER/)
+      assert.equal(countStarts(workspaceDir, 'validate'), 1)
+      assert.equal(countStarts(workspaceDir, 'export'), 0)
+      assert.equal((await client.listArtifacts(run.id)).length, 0)
+      assert.equal((await client.openGates(run.id)).length, 0)
+      await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      overflowRunId = run.id
+    } finally {
+      await client.close()
+    }
+    const shutdown = await stopHost(host, dataDir, 'overflow-csv')
+    if (!finalRun) throw new Error('Overflow CSV path did not read the final run')
+    return buildReceipt('overflow-csv', overflowRunId, finalRun, workspaceDir, shutdown.activeHandles, challenge)
+  } finally {
+    await killHost(host)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function revisionOverflowPath(challenge: string | null): Promise<ScenarioReceipt> {
+  const root = makeTempRoot()
+  const workspaceDir = await createWorkspaceDir(root, fixturePath)
+  const dataDir = join(root, 'data')
+  const token = `beam-revision-overflow-${Date.now()}`
+  let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let overflowRunId = ''
+  try {
+    host = await startHost(dataDir, token)
+    assertBeamHost(host, token)
+    const client = await BeamClient.connect({ endpoint: host.ready.wsUrl, token })
+    try {
+      const workspace = await client.createWorkspace(workspaceDir)
+      const run = await client.submitPartsList(workspace.id, 'parts-list.csv')
+      const events = new RunEvents(client, run.id, 0)
+      const gateEvent = await events.waitFor(
+        (envelope) =>
+          envelope.event.type === 'gate.opened' &&
+          envelope.event.gate.taskId === 'validate' &&
+          envelope.event.gate.phase === 'after'
+      )
+      assert.equal(gateEvent.event.type, 'gate.opened')
+      const gateId = gateEvent.event.type === 'gate.opened' ? gateEvent.event.gate.id : ''
+      const before = artifactByTask(await client.listArtifacts(run.id), 'validate')
+      assert.equal(before.length, 1)
+      assert.equal(countStarts(workspaceDir, 'export'), 0)
+
+      events.stopAt(
+        (envelope) =>
+          envelope.event.type === 'run.status' && envelope.event.status === 'failed'
+      )
+      const resolved = await client.reviseGate(
+        gateId,
+        `part A-300 quantity=${Number.MAX_SAFE_INTEGER}`
+      )
+      assert.equal(resolved.status, 'revised')
+      await events.waitFor(
+        (envelope) =>
+          envelope.event.type === 'run.status' && envelope.event.status === 'failed'
+      )
+      await events.done
+
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'failed')
+      assert.deepEqual(
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        [
+          ['validate', 'failed', 2],
+          ['export', 'cancelled', 0]
+        ]
+      )
+      assert.match(currentRun.tasks[0]!.error ?? '', /INVALID_REVISION/)
+      assert.match(currentRun.tasks[0]!.error ?? '', /Number\.MAX_SAFE_INTEGER/)
+      assert.equal(countStarts(workspaceDir, 'validate'), 2)
+      assert.equal(countStarts(workspaceDir, 'export'), 0)
+      const artifacts = await client.listArtifacts(run.id)
+      assert.equal(artifactByTask(artifacts, 'validate').length, 1)
+      assert.equal(artifactByTask(artifacts, 'export').length, 0)
+      assert.equal((await client.openGates(run.id)).length, 0)
+      await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      overflowRunId = run.id
+    } finally {
+      await client.close()
+    }
+    const shutdown = await stopHost(host, dataDir, 'revision-overflow')
+    if (!finalRun) throw new Error('Revision overflow path did not read the final run')
+    return buildReceipt(
+      'revision-overflow',
+      overflowRunId,
+      finalRun,
+      workspaceDir,
+      shutdown.activeHandles,
+      challenge
+    )
+  } finally {
+    await killHost(host)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 async function runScenarioPath(
   scenario: string,
   challenge: string | null
@@ -824,6 +1077,15 @@ async function runScenarioPath(
       break
     case 'malformed':
       receipt = await malformedPath(challenge)
+      break
+    case 'limit':
+      receipt = await safeLimitPath(challenge)
+      break
+    case 'overflow-csv':
+      receipt = await overflowCsvPath(challenge)
+      break
+    case 'revision-overflow':
+      receipt = await revisionOverflowPath(challenge)
       break
     default:
       throw new Error(`Unknown scenario: ${scenario}`)

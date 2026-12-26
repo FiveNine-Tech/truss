@@ -112,6 +112,17 @@ function parsePartCode(raw: string, context: string): string {
   return value
 }
 
+function sumSafeQuantities(parts: readonly Pick<Part, 'quantity'>[]): number {
+  let total = 0
+  for (const part of parts) {
+    total += part.quantity
+    if (!Number.isSafeInteger(total)) {
+      throw new Error('Parts list totalQuantity exceeds Number.MAX_SAFE_INTEGER')
+    }
+  }
+  return total
+}
+
 export function parsePartsCsv(raw: string): Part[] {
   const rows = parseCsvRows(raw)
   const header = rows[0]
@@ -146,6 +157,7 @@ export function parsePartsCsv(raw: string): Part[] {
     const quantity = parsePositiveInteger(row[3]!, `quantity on row ${rowNumber}`)
     parts.push({ part, description, material, quantity })
   }
+  sumSafeQuantities(parts)
   return parts
 }
 
@@ -164,14 +176,16 @@ export function applyRevision(parts: readonly Part[], revision: RevisionFeedback
   if (!parts.some((part) => part.part === revision.part)) {
     throw new Error(`Revision part ${revision.part} does not exist`)
   }
-  return parts.map((part) =>
+  const revised = parts.map((part) =>
     part.part === revision.part ? { ...part, quantity: revision.quantity } : { ...part }
   )
+  sumSafeQuantities(revised)
+  return revised
 }
 
 export function buildPartsPayload(parts: readonly Part[]): PartsListPayload {
   if (parts.length !== 4) throw new Error(`Parts list must contain exactly 4 rows, got ${parts.length}`)
-  const totalQuantity = parts.reduce((sum, part) => sum + part.quantity, 0)
+  const totalQuantity = sumSafeQuantities(parts)
   return {
     schema: PARTS_LIST_SCHEMA,
     parts: parts.map((part) => ({ ...part })),
@@ -216,7 +230,7 @@ export function validatePartsPayload(value: unknown): PartsListPayload {
       quantity: record.quantity
     })
   }
-  const totalQuantity = parts.reduce((sum, part) => sum + part.quantity, 0)
+  const totalQuantity = sumSafeQuantities(parts)
   if (candidate.totalQuantity !== totalQuantity) {
     throw new Error('Parts list totalQuantity does not match the part rows')
   }
