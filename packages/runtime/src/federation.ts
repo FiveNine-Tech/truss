@@ -1,4 +1,5 @@
 import type {
+  NodeInfo,
   PeerNode,
   TaskTarget,
   WorkerEvent,
@@ -20,6 +21,7 @@ export interface FederationCallbacks {
 }
 
 export class FederationManager {
+  private readonly pending = new Map<string, TrussRpcClient>()
   private readonly peers = new Map<string, ConnectedPeer>()
   // Session-known IDs stay reserved after disconnect or closeAll.
   private readonly knownNodeIds = new Set<string>()
@@ -35,27 +37,50 @@ export class FederationManager {
     token: string
     expectedFingerprint?: string
   }): Promise<PeerNode> {
-    const client = new TrussRpcClient({ endpoint: params.url, token: params.token })
-    await client.connect()
+    const { url, token } = params
+    const client = new TrussRpcClient({ endpoint: url, token }, 'peer')
+    const previous = this.pending.get(url)
+    this.pending.set(url, client)
+    const checkCurrent = (): void => {
+      if (this.pending.get(url) !== client) {
+        throw new TrussRpcError('CANCELLED', 'Peer connection superseded')
+      }
+    }
 
-    const info = await client.call('node.info', {})
-    if (params.expectedFingerprint && info.fingerprint !== params.expectedFingerprint) {
+    try {
+      const retiring = [...this.peers.values()].filter(({ record }) => record.url === url)
+      await Promise.all([previous?.close(), ...retiring.map(({ record }) => this.disconnectPeer(record.nodeId))])
+      checkCurrent()
+      await client.connect()
+      checkCurrent()
+      const info = client.nodeInfo!
+      if (params.expectedFingerprint && info.fingerprint !== params.expectedFingerprint) {
+        throw new TrussRpcError(
+          'UNAUTHORIZED',
+          `Peer fingerprint mismatch: expected ${params.expectedFingerprint}, got ${info.fingerprint}`
+        )
+      }
+
+      const existing = this.peers.get(info.nodeId)
+      if (existing) {
+        await existing.client.close().catch(() => {})
+        checkCurrent()
+      }
+      if (!client.isConnected) throw new TrussRpcError('PEER_UNAVAILABLE', 'Peer disconnected')
+      return this.registerPeer(client, info, url, params.name)
+    } catch (error) {
       await client.close()
-      throw new TrussRpcError(
-        'UNAUTHORIZED',
-        `Peer fingerprint mismatch: expected ${params.expectedFingerprint}, got ${info.fingerprint}`
-      )
+      throw error
+    } finally {
+      if (this.pending.get(url) === client) this.pending.delete(url)
     }
+  }
 
-    const existing = this.peers.get(info.nodeId)
-    if (existing) {
-      await existing.client.close().catch(() => {})
-    }
-
+  private registerPeer(client: TrussRpcClient, info: NodeInfo, url: string, name?: string): PeerNode {
     const record: PeerNode = {
       nodeId: info.nodeId,
-      name: params.name ?? info.name,
-      url: params.url,
+      name: name ?? info.name,
+      url,
       fingerprint: info.fingerprint,
       capabilities: info.capabilities,
       executors: info.executors,
@@ -82,7 +107,7 @@ export class FederationManager {
     if (!peer) return false
     this.peers.delete(nodeId)
     await peer.client.close().catch(() => {})
-    this.callbacks.onPeerDisconnected?.(nodeId)
+    if (!this.peers.has(nodeId)) this.callbacks.onPeerDisconnected?.(nodeId)
     return true
   }
 
@@ -195,8 +220,9 @@ export class FederationManager {
   }
 
   async closeAll(): Promise<void> {
-    const all = [...this.peers.values()]
+    const all = [...this.pending.values(), ...[...this.peers.values()].map((p) => p.client)]
+    this.pending.clear()
     this.peers.clear()
-    await Promise.allSettled(all.map((p) => p.client.close()))
+    await Promise.allSettled(all.map((client) => client.close()))
   }
 }
