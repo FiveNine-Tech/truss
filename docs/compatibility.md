@@ -6,10 +6,11 @@ commits in this table keep package version `0.1.0` and RPC protocol version 1,
 so use the commit hash, not the package version, to identify behavior. Version
 references below identify tested snapshots rather than a moving current main:
 `4f1f948` (#37) adds ambiguous-dispatch handling, `96389b6` (#40) adds optional
-restricted compute peer tokens, and `f693551` (#39) adds transport-security
-checks. The six documented historical SDK/daemon combinations across three
-commits (`b0b3e34`, `5c15116` and `9a51a8f`) remain the recorded evidence; they
-were not rerun on those later snapshots.
+restricted compute peer tokens, `f693551` (#39) adds transport-security
+checks, and `a3f4f6f` (#41) confines Stage and Beam approved artifact reads to
+the workspace. The six documented historical SDK/daemon combinations across
+three commits (`b0b3e34`, `5c15116` and `9a51a8f`) remain the recorded
+evidence; they were not rerun on those later snapshots.
 
 ## Tested environment
 
@@ -50,6 +51,7 @@ were not rerun on those later snapshots.
 | `4f1f948` | tested snapshot (adds #37 to `b0b3e34`) | `0.1.0` | 1 | 2 | Baseline plus #37: ambiguous federated dispatch stream error or early close without a terminal event fails once as non-retryable `PEER_STREAM_ERROR` with outcome-unknown diagnostic even if the peer stays connected; explicit retryable failures still retry; late events after a terminal event are ignored; local callback/recording faults stay local without retry; error values use safe fixed text |
 | `96389b6` | tested snapshot (adds #40 to `4f1f948`) | `0.1.0` | 1 | 2 | Operator `token`/`additionalTokens` keep full access; optional compute-only peer tokens (`peerTokens`, `TRUSS_PEER_TOKENS` or `TRUSS_PEER_TOKENS_FILE`) are restricted to `node.info`, `federation.dispatch`, `federation.sendInput` and `federation.cancel`; no schema change |
 | `f693551` | tested snapshot (adds #39 to `96389b6`) | `0.1.0` | 1 | 2 | Plaintext `ws://` clients only for loopback targets; non-loopback endpoints require trusted `wss://` with certificate-chain and hostname verification, no plaintext fallback and no redirects; built-in plaintext loopback listener needs external trusted TLS termination for non-loopback use |
+| `a3f4f6f` | local candidate snapshot (adds #41 to `f693551`) | `0.1.0` | 1 | 2 | Previous snapshot plus #41: Stage and Beam approved artifact reads resolve and verify regular files within the trusted workspace through one descriptor; no protocol or schema change |
 | `5c15116` | earlier tested snapshot (before #34 and #36; includes #28) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; **no `run.submit`** (#34); **no `tokenFile` or redacted bootstrap** (#36): readiness stdout prints the plaintext `token` |
 | `9a51a8f` | earlier tested snapshot (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations (no #28 exact object selector); **no `run.submit`** (#34); readiness stdout prints the plaintext `token` and writes no `tokenFile` (#36 absent) |
 
@@ -76,6 +78,76 @@ redacted records. Never display, report or commit raw legacy readiness output.
 An RPC `protocolVersion` other than 1 is rejected by both current and tested
 older SDKs at connect time with `PEER_UNAVAILABLE` before any write. Application
 versions may differ while protocol version 1 matches.
+
+## Tested local candidate pairings (M4)
+
+A separate local rerun on 2026-12-26 UTC exercised installed local `pnpm pack`
+archives of candidate `a3f4f6f` (#41) and historical `b0b3e34` (`0.1.0`) on
+Linux x64, loopback only, with synthetic credentials, disposable data
+directories and mock workers. The two archive sets were installed separately
+with `@truss` registry access blocked, no workspace links and no prebuilt node
+modules. Both snapshots use RPC protocol 1 and SQLite schema 2. These are the
+only four candidate/historical pairings run in this rerun; the historical
+six-combination matrix above was not rerun.
+
+| SDK | Daemon | RPC | SQLite schema | Result |
+| :--- | :--- | :--- | :--- | :--- |
+| `a3f4f6f` | `b0b3e34` | 1 | 2 | PASS |
+| `b0b3e34` | `a3f4f6f` | 1 | 2 | PASS |
+| `a3f4f6f` | `a3f4f6f` | 1 | 2 | PASS |
+| `b0b3e34` | `b0b3e34` | 1 | 2 | PASS |
+
+Each row authenticated, matched the readiness identity and fingerprint, and
+preserved target values for untargeted and exact-ID tasks that ran on the
+expected node. A keyed two-task submission paused at an after gate with zero
+downstream attempts; immediate replay returned the same ID. After SDK
+disconnect and reconnect, approval succeeded; replay after completion returned
+the original ID, and changing the title under the same key returned `CONFLICT`.
+Resuming events after cursor 33 returned 34–45 with one gate resolution, and
+combined envelopes matched a full replay. All attempts were one. Read-only
+SQLite checks after clean shutdown showed one submission, one gate, 45 events
+and four successful first dispatches for four distinct tasks per row. Other
+historical builds, shared keys across different clients, cross-host operation,
+live backup, crash injection, other platforms, paid workloads and publication
+were not tested.
+
+The four pairings ran on disposable databases. A separate schema 2 drill with
+the retained builds let `b0b3e34` seed and cleanly stop the database before an
+offline backup, `a3f4f6f` upgrade one fresh copy, and `b0b3e34` restore another
+fresh copy of the untouched original backup; identity and counts were
+preserved, and the restore did not include writes made after the switch. The
+pairing review checked retained records and snapshots from that drill and from
+the separate SQL fixture migration tests (the synthetic repository fixture,
+unversioned and explicitly marked `PRAGMA user_version=1`) rather than
+rerunning them. A later drill using a real schema 1 database generated by the
+`5c15116` daemon with its rollback restore is summarized in
+[upgrade.md](upgrade.md#isolated-drill-results-2026-12-26-utc).
+
+### Retained local archive digests
+
+All tested builds still report package version `0.1.0`. Identify them by commit
+and retained archive SHA-256 rather than package version alone; a fresh repack
+is not guaranteed to produce the same bytes. The verified local archives
+(built from `git archive`, frozen offline installs, `pnpm build` and
+`pnpm pack`) had these SHA-256 values; `@truss/protocol` is identical across
+both commits because its source did not change.
+
+| Package | `a3f4f6f` archive SHA-256 | `b0b3e34` archive SHA-256 |
+| :--- | :--- | :--- |
+| `@truss/cli` | `6cb74798588d5721c160d62f6af2dcb09d7e1e8a00d3ad8a7483dea773d9c55f` | `f802658a78b27607ac98305722db829d6c7eac16b9c837448b2c0b4303fd2201` |
+| `@truss/orchestrator` | `d4de4a58825ff0aa813704120a69b50304cd6f675d127a2d1db096a063c095c1` | `fda21cc1f5ffec2770bb98447497b14bad9b7f6db7f79369eaab1ea3489c7c6b` |
+| `@truss/protocol` | `e81faf5da00eeee4164431f99c67dceac1a2d40870884206b6d73cee091d49ae` | `e81faf5da00eeee4164431f99c67dceac1a2d40870884206b6d73cee091d49ae` |
+| `@truss/runtime` | `8552e55fbc50db0f7aad7dfad53c6b67f38f973b3c73eb12807342d1588e4f79` | `d8c0d122fcfaf2cc585e3faf22a2ce3e742ef3547ea10b5fd86c11f7c8241849` |
+| `@truss/sdk` | `ee05bd275ec6bfad5711d7abd348fd4e4918911124bb7e58d630fc7858942c24` | `d7f66ffbe5bfa919f1d7c2e7698f85917522c9796c0d7c23b971388fd6a1ee86` |
+| `@truss/transport` | `16dd4093515644d7d3bf7d59f7e166fdcd43aca0009b98c4ccb7fa6603108658` | `2410f7f90e0932ee07c73674278bf3aeec96d0c413aa9b5c019bb56f8363ac1e` |
+| `@truss/trussd` | `b493510b5e5164d09a596f24f3a913084d4fe8665f305d4d7fbadd5c4a58eef0` | `3795730f4fcf9f2747f38a0b403a518c7fa2dee980f73b43b2a54f1882e31012` |
+
+Repacking unchanged source directly matched most of these archives, but a first
+repack of `@truss/orchestrator` and `@truss/runtime` differed only in
+`package.json` dependency key order, and repeating `pnpm pack` without edits
+reproduced each eventual digest. Compare the retained original archives and
+their SHA-256; these local archives do not claim reproducible builds or a
+public release.
 
 ## Tested snapshot beyond the historical baseline (PR #37)
 
