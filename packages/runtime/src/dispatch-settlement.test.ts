@@ -117,6 +117,118 @@ test('a late handle cannot publish or accept input for the retry', async (t) => 
   ])
 })
 
+for (const mode of ['explicit', 'implicit', 'reused ID', 'reentrant', 'nested listener']) {
+  test(`pending input cannot resume a newer question (${mode})`, { timeout: 5000 }, async (t) => {
+    const { runtime, store, orchestrator, start, timeline } = fixture(t)
+    const nextId = mode === 'reused ID' ? 'q1' : 'q2'
+    let askNext!: () => void
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const inputs: (string | undefined)[] = []
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        const ask = (questionId: string) => emit({ type: 'question', questionId, prompt: 'Continue?', ts: 1 })
+        ask('q1')
+        askNext = () => ask(nextId)
+        return {
+          dispatchId,
+          async sendInput(message) {
+            inputs.push(message.replyToQuestionId)
+            if (inputs.length === 1) {
+              if (mode === 'reentrant') askNext()
+              await pending
+            }
+          },
+          async cancel() {}
+        }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = () => store.getTask(run.id, 'a')
+    const dispatch = task().currentDispatchId
+    const answer = (replyToQuestionId?: string) =>
+      orchestrator.sendTaskInput(run.id, 'a', { text: 'yes', replyToQuestionId })
+    const firstId = mode === 'implicit' ? undefined : 'q1'
+    if (mode === 'nested listener') {
+      let nested = false
+      store.onEvent(({ event }) => {
+        if (!nested && event.type === 'worker.event' && event.event.type === 'question') {
+          nested = true
+          askNext()
+        }
+      })
+    }
+    const delivery = answer(firstId)
+    if (mode !== 'reentrant') askNext()
+    const paused = timeline()
+    assert.deepEqual(paused.slice(-2), [['question', dispatch], ['paused_question', dispatch]])
+    release()
+    assert.deepEqual(await delivery, { delivered: true })
+    assert.equal(task().status, 'paused_question')
+    assert.deepEqual(timeline(), paused)
+
+    if (mode === 'explicit') {
+      assert.deepEqual(await answer('q1'), { delivered: true })
+      assert.deepEqual(timeline(), paused)
+    }
+    const secondId = mode === 'implicit' ? undefined : nextId
+    assert.deepEqual(await answer(secondId), { delivered: true })
+    assert.deepEqual(inputs, mode === 'explicit' ? ['q1', 'q1', 'q2'] : [firstId, secondId])
+    assert.equal(task().status, 'running')
+    assert.deepEqual(timeline(), [...paused, ['running', dispatch]])
+  })
+}
+
+for (const fault of ['ABORT', 'IGNORE', 'nested ABORT', 'nested IGNORE', 'listener']) {
+  test(`only a committed question supersedes the previous pause (${fault})`, { timeout: 5000 }, async (t) => {
+    const { runtime, store, orchestrator, start, db, timeline } = fixture(t)
+    const nested = fault.startsWith('nested')
+    const committed = fault === 'listener'
+    let askNext!: () => void
+    if (!committed) {
+      const action = fault.endsWith('IGNORE') ? 'IGNORE' : "ABORT, 'question failed'"
+      db.exec(`CREATE TRIGGER block_question BEFORE INSERT ON events
+        WHEN json_extract(NEW.payload_json, '$.event.questionId') = 'q2'
+        BEGIN SELECT RAISE(${action}); END`)
+    }
+    store.onEvent(({ event }) => {
+      if (event.type !== 'worker.event' || event.event.type !== 'question') return
+      if (nested && event.event.questionId === 'q1') askNext()
+      if (committed && event.event.questionId === 'q2') throw new Error('listener failed')
+    })
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        askNext = () => emit({ type: 'question', questionId: 'q2', prompt: 'Second?', ts: 1 })
+        emit({ type: 'question', questionId: 'q1', prompt: 'First?', ts: 1 })
+        return { dispatchId, async sendInput() {}, async cancel() {} }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = () => store.getTask(run.id, 'a')
+    const dispatch = task().currentDispatchId
+    const answer = (replyToQuestionId: string) =>
+      orchestrator.sendTaskInput(run.id, 'a', { text: 'yes', replyToQuestionId })
+    if (!nested) askNext()
+    const paused = timeline()
+    assert.equal(task().status, 'paused_question')
+    assert.deepEqual(paused.slice(3), [
+      ['question', dispatch], ['paused_question', dispatch], ...(committed ? [['question', dispatch]] : [])
+    ])
+    await answer('q1')
+    if (committed) {
+      assert.equal(task().status, 'paused_question')
+      assert.deepEqual(timeline(), paused)
+      await answer('q2')
+    }
+    assert.equal(task().status, 'running')
+    assert.deepEqual(timeline(), [...paused, ['running', dispatch]])
+  })
+}
+
 for (const outcome of ['cancel', 'complete', 'retry', 'retry with input error']) {
   test(`pending input cannot resume a settled dispatch after ${outcome}`, async (t) => {
     const { runtime, store, orchestrator, start, rows, timeline } = fixture(t)

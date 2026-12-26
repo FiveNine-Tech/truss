@@ -55,11 +55,16 @@ export class TrussStore {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath, { timeout: WRITE_TIMEOUT_MS })
-    if (dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;')
+    try {
+      this.db.exec('PRAGMA foreign_keys = ON;')
+      this.migrateSchema()
+      if (dbPath !== ':memory:') {
+        this.db.exec('PRAGMA journal_mode = WAL;')
+      }
+    } catch (error) {
+      this.db.close()
+      throw error
     }
-    this.db.exec('PRAGMA foreign_keys = ON;')
-    this.initSchema()
   }
 
   close(): void {
@@ -78,9 +83,14 @@ export class TrussStore {
     return () => this.eventListeners.delete(entry)
   }
 
-  appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
+  appendEvent(
+    event: RuntimeEventPayload,
+    scope?: EventScope,
+    onCommitted?: () => void
+  ): RuntimeEventEnvelope {
     if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
     const stored = this.insertEvent(event, scope)
+    onCommitted?.()
     this.publish(stored)
     return stored.envelope
   }
@@ -518,8 +528,8 @@ export class TrussStore {
     return true
   }
 
-  private transaction<T>(write: () => T): T {
-    this.db.exec('BEGIN')
+  private transaction<T>(write: () => T, mode: 'DEFERRED' | 'IMMEDIATE' = 'DEFERRED'): T {
+    this.db.exec(`BEGIN ${mode}`)
     try {
       const result = write()
       this.db.exec('COMMIT')
@@ -1143,7 +1153,35 @@ export class TrussStore {
 
   // --- Private Helpers ---
 
-  private initSchema(): void {
+  private migrateSchema(): void {
+    const migrations = [() => this.createSchemaV1()]
+    const readVersion = () => {
+      const version = this.db.prepare('PRAGMA user_version').get()?.user_version
+      if (typeof version !== 'number' || version < 0) {
+        throw new Error(`Invalid Truss schema version ${version}`)
+      }
+      if (version > migrations.length) {
+        throw new Error(`Truss schema version ${version} is newer than supported version ${migrations.length}`)
+      }
+      return version
+    }
+    if (readVersion() === migrations.length) return
+
+    // Another direct opener may finish migrating while we wait for the writer lock.
+    this.db.exec('PRAGMA busy_timeout = 1000')
+    this.transaction(() => {
+      const version = readVersion()
+      for (const [index, migrate] of migrations.entries()) {
+        if (index < version) continue
+        migrate()
+        this.db.exec(`PRAGMA user_version = ${index + 1}`)
+      }
+    }, 'IMMEDIATE')
+    this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`)
+  }
+
+  // Both empty databases and unversioned 0.1.0 stores start at version zero.
+  private createSchemaV1(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY,
