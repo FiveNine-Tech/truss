@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { FederationManager } from './federation.js'
-import { TrussRpcError, TrussRpcServer } from '@truss/transport'
+import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
 import type { WorkerEvent } from '@truss/protocol'
 
 test('peer dispatch stops on malformed stream chunks and keeps the peer usable', { timeout: 5000 }, async (t) => {
@@ -86,4 +86,59 @@ test('peer dispatch stops on malformed stream chunks and keeps the peer usable',
   )
   await handle.cancel()
   assert.equal(peer.client.isConnected, true)
+})
+
+test('hub maps malformed peer handshakes to legacy peer errors without registering', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const peerServer = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({ fingerprint: 'raw-peer-secret' }) as never
+    }
+  })
+  await peerServer.start()
+  const federation = new FederationManager()
+  const hub = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'hub', name: 'hub', fingerprint: 'hub-fp', protocolVersion: 1,
+        capabilities: [], executors: [], startedAt: ''
+      }),
+      'node.peers.connect': (params) => federation.connectPeer(params),
+      'workspace.list': () => ({ workspaces: [] })
+    }
+  })
+  await hub.start()
+  const client = new TrussRpcClient({ token, endpoint: `ws://127.0.0.1:${hub.wsPort}` })
+  t.after(async () => {
+    await client.close()
+    await federation.closeAll()
+    await hub.stop()
+    await peerServer.stop()
+  })
+  await client.connect()
+
+  const start = performance.now()
+  await assert.rejects(
+    client.call('node.peers.connect', {
+      url: `ws://127.0.0.1:${peerServer.wsPort}`,
+      token
+    }, { timeoutMs: 500 }),
+    (error: unknown) => {
+      assert.ok(error instanceof TrussRpcError)
+      assert.equal(error.code, 'PEER_UNAVAILABLE')
+      assert.match(error.message, /invalid node\.info/i)
+      assert.doesNotMatch(error.message, /raw-peer-secret/)
+      assert.equal(error.data, undefined)
+      return true
+    }
+  )
+  assert.ok(performance.now() - start < 500)
+  assert.deepEqual(federation.listPeers(), [])
+  assert.equal(federation.resolvePeer('test'), null)
+  assert.deepEqual(await client.call('workspace.list', {}), { workspaces: [] })
+  assert.equal(client.isConnected, true)
 })
