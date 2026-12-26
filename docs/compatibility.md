@@ -3,13 +3,13 @@
 Verified on 2026-12-26 UTC against the tested historical baseline commit
 `b0b3e34` (`0.1.0`, RPC protocol version 1, SQLite schema version 2). All
 commits in this table keep package version `0.1.0` and RPC protocol version 1,
-so use the commit hash, not the package version, to identify behavior. At the
-time of this verification snapshot, main tip was `4f1f948` (#37) after that
-baseline; its additional dispatch behavior is described below. Subsequent
-mainline `96389b6` (#40) adds optional restricted compute peer tokens without
-changing the historical evidence. The six documented historical SDK/daemon
-combinations across three commits (`b0b3e34`, `5c15116` and `9a51a8f`) remain the
-recorded evidence; they were not rerun on `4f1f948` or `96389b6`.
+so use the commit hash, not the package version, to identify behavior. Version
+references below identify tested snapshots rather than a moving current main:
+`4f1f948` (#37) adds ambiguous-dispatch handling, `96389b6` (#40) adds optional
+restricted compute peer tokens, and `f693551` (#39) adds transport-security
+checks. The six documented historical SDK/daemon combinations across three
+commits (`b0b3e34`, `5c15116` and `9a51a8f`) remain the recorded evidence; they
+were not rerun on those later snapshots.
 
 ## Tested environment
 
@@ -26,9 +26,10 @@ recorded evidence; they were not rerun on `4f1f948` or `96389b6`.
   to documentation.
 - CI runs Ubuntu 24.04 with Node.js `24.24.0` and pnpm `10.34.10` in the
   `verify`, `installed-packages`, `stage-example` and `beam-example` jobs.
-- Not tested: macOS, Windows, non-x64 platforms, multiple physical hosts,
-  remote file transfer, load tests, crash injection beyond the isolated SIGKILL
-  drill in [upgrade.md](upgrade.md), or public package publication.
+- Not tested: macOS, Windows, non-x64 platforms, actual cross-host/cross-machine
+  operation, remote file transfer, paid workloads, load tests, crash injection
+  beyond the isolated SIGKILL drill in [upgrade.md](upgrade.md), or public
+  package publication.
 
 ## Scope and boundaries
 
@@ -39,16 +40,18 @@ recorded evidence; they were not rerun on `4f1f948` or `96389b6`.
 | Mock federation demo | `pnpm demo:federation` runs two `TrussRuntime` nodes in one process on loopback with scripted mock workers. It is not a multi-host, GPU, or real-worker test. |
 | Stage and Beam examples | Local installed-archive verification with deterministic workers and real files in one workspace. No Stage/Beam application, GPU, model account, or remote host is included. |
 | Distribution | Local `pnpm pack` archives only. The repository neither publishes `@truss` packages nor promises a registry release. |
-| Remote and paid workloads | Not verified or promised. Remote transport, real remote workers, billing, and untrusted peers remain deferred work; see [architecture](architecture.md). |
+| Remote and paid workloads | Actual cross-host/cross-machine operation, real remote workers, billing and paid workloads remain unverified. In the `f693551` snapshot, plaintext `ws://` clients are allowed only for loopback targets; non-loopback endpoints require trusted `wss://` with certificate-chain and hostname verification, no plaintext fallback and no redirects. Built-in `trussd` is a plaintext listener that needs an external trusted TLS terminator for non-loopback access; built-in TLS termination and production remote deployment are not provided. See [README](../README.md#transport-security) and [architecture](architecture.md#33-transport-layer). |
 
 ## Version matrix
 
 | Commit | Position | Package version | Protocol | SQLite schema | Relevant behavior |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `b0b3e34` | tested historical baseline (includes #28, #34 and #36) | `0.1.0` | 1 | 2 | Exact `{ id }` selector (#28), `run.submit` with caller-scoped keys (#34), RPC reply validation, generated `tokenFile` bootstrap and credential-safe readiness/logs (#36), restart recovery |
-| `4f1f948` | main snapshot for this verification (adds #37 to `b0b3e34`) | `0.1.0` | 1 | 2 | Baseline plus #37: ambiguous federated dispatch stream error or early close without a terminal event fails once as non-retryable `PEER_STREAM_ERROR` with outcome-unknown diagnostic even if the peer stays connected; explicit retryable failures still retry; late events after a terminal event are ignored; local callback/recording faults stay local without retry; error values use safe fixed text |
-| `5c15116` | previous main (before #34 and #36; includes #28) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; **no `run.submit`** (#34); **no `tokenFile` or redacted bootstrap** (#36): readiness stdout prints the plaintext `token` |
-| `9a51a8f` | older main (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations (no #28 exact object selector); **no `run.submit`** (#34); readiness stdout prints the plaintext `token` and writes no `tokenFile` (#36 absent) |
+| `4f1f948` | tested snapshot (adds #37 to `b0b3e34`) | `0.1.0` | 1 | 2 | Baseline plus #37: ambiguous federated dispatch stream error or early close without a terminal event fails once as non-retryable `PEER_STREAM_ERROR` with outcome-unknown diagnostic even if the peer stays connected; explicit retryable failures still retry; late events after a terminal event are ignored; local callback/recording faults stay local without retry; error values use safe fixed text |
+| `96389b6` | tested snapshot (adds #40 to `4f1f948`) | `0.1.0` | 1 | 2 | Operator `token`/`additionalTokens` keep full access; optional compute-only peer tokens (`peerTokens`, `TRUSS_PEER_TOKENS` or `TRUSS_PEER_TOKENS_FILE`) are restricted to `node.info`, `federation.dispatch`, `federation.sendInput` and `federation.cancel`; no schema change |
+| `f693551` | tested snapshot (adds #39 to `96389b6`) | `0.1.0` | 1 | 2 | Plaintext `ws://` clients only for loopback targets; non-loopback endpoints require trusted `wss://` with certificate-chain and hostname verification, no plaintext fallback and no redirects; built-in plaintext loopback listener needs external trusted TLS termination for non-loopback use |
+| `5c15116` | earlier tested snapshot (before #34 and #36; includes #28) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; **no `run.submit`** (#34); **no `tokenFile` or redacted bootstrap** (#36): readiness stdout prints the plaintext `token` |
+| `9a51a8f` | earlier tested snapshot (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations (no #28 exact object selector); **no `run.submit`** (#34); readiness stdout prints the plaintext `token` and writes no `tokenFile` (#36 absent) |
 
 ## Tested SDK and daemon combinations
 
@@ -74,7 +77,7 @@ An RPC `protocolVersion` other than 1 is rejected by both current and tested
 older SDKs at connect time with `PEER_UNAVAILABLE` before any write. Application
 versions may differ while protocol version 1 matches.
 
-## Main snapshot beyond the historical baseline (PR #37)
+## Tested snapshot beyond the historical baseline (PR #37)
 
 The `4f1f948` snapshot (#37) adds non-retryable handling for ambiguous federated
 dispatch. If a peer dispatch stream errors or closes before a terminal
@@ -86,7 +89,7 @@ stay local: nonterminal notifications are warned without blocking terminal
 results, terminal settlement faults use the settlement diagnostic, rejected
 async callbacks are isolated, and unreadable error values use fixed safe text.
 See [architecture.md](architecture.md) for details. The historical six-combination
-matrix above was not rerun on `4f1f948`.
+matrix above was not rerun on later snapshots.
 
 ## Idempotent submission limits
 
@@ -107,8 +110,8 @@ Keyed submission requires both an SDK that exposes `runs.submit` and a daemon
 that implements it. Old SDKs have no method and old daemons return
 `METHOD_NOT_FOUND`; do not silently fall back to keyless `run.create` when
 idempotency is required. Historical `b0b3e34`/`4f1f948` baseline daemons
-configured a single full-access operator token. Current mainline `96389b6`
-(#40) keeps the operator `token` (and optional `additionalTokens`) for full
+configured a single full-access operator token. The tested `96389b6` (#40)
+snapshot keeps the operator `token` (and optional `additionalTokens`) for full
 access and adds optional compute-only peer tokens restricted to `node.info`,
 `federation.dispatch`, `federation.sendInput` and `federation.cancel`; see
 [README](../README.md#restricted-peer-compute-tokens) and
@@ -121,8 +124,8 @@ and never use a replay key as permission to retry uncertain external work.
 
 ## Upgrade and storage compatibility
 
-- **Schema v1 to v2 only:** the tested `b0b3e34` baseline (and the `4f1f948`
-  snapshot, unchanged for schema) accepts empty stores, the 0.1.0 unversioned
+- **Schema v1 to v2 only:** the tested `b0b3e34` baseline (and the `4f1f948`,
+  `96389b6` and `f693551` snapshots, unchanged for schema) accepts empty stores, the 0.1.0 unversioned
   fixture and schema version 1 stores, and migrates them atomically to schema
   version 2 (adding `run_submissions`). Stored `target` fields are not
   converted. A schema version 1 binary rejects a version 2 store before changing
@@ -131,8 +134,9 @@ and never use a replay key as permission to retry uncertain external work.
   open gate preserved runs, tasks and events; restore and re-migration also
   passed. See [upgrade.md](upgrade.md).
 - **Object selector is separate from schema:** `{ id }` arrived in commit
-  `34e7d69` (#28), before schema v2. The `b0b3e34` baseline (and the `4f1f948`
-  snapshot) can dispatch stored object targets after a pure v1 to v2 migration. Before writing new `{ id }` targets,
+  `34e7d69` (#28), before schema v2. The `b0b3e34` baseline (and the `4f1f948`,
+  `96389b6` and `f693551` snapshots) can dispatch stored object targets after a
+  pure v1 to v2 migration. Before writing new `{ id }` targets,
   upgrade the coordinator and every SDK or application that reads task records;
   old servers return `INVALID_PARAMS`, and old readers treat the field as a
   string. Before downgrading to a coordinator predating `{ id }`, let

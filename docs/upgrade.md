@@ -1,9 +1,11 @@
 # Upgrade, backup, restore, and recovery
 
-Historical drill baseline: `0.1.0` commit `b0b3e34`; the verification main
-snapshot `4f1f948` adds #37 dispatch-retry behavior without changing SQLite
-schema or target semantics (see [compatibility.md](compatibility.md)). Architecture details
-remain in [architecture.md](architecture.md).
+Historical drill baseline: `0.1.0` commit `b0b3e34`; tested snapshots
+`4f1f948` (#37) add dispatch-retry behavior, `96389b6` (#40) adds optional
+compute peer credentials, and `f693551` (#39) adds transport-security policy,
+none changing SQLite schema or target semantics (see
+[compatibility.md](compatibility.md)). Architecture details remain in
+[architecture.md](architecture.md).
 
 ## Safety rules
 
