@@ -77,7 +77,7 @@ export class TrussClient {
   readonly events = {
     subscribe: (
       params?: RpcParamsInput<'events.subscribe'>,
-      options?: { signal?: AbortSignal }
+      options?: { signal?: AbortSignal; timeoutMs?: number }
     ): AsyncIterable<RuntimeEventEnvelope> =>
       this.rpc.subscribe('events.subscribe', params ?? {}, options)
   }

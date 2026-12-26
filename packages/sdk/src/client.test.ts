@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { TrussRpcServer } from '@truss/transport'
 import { createTrussClient, TrussClient } from './client.js'
 
@@ -71,4 +73,108 @@ test('SDK gates concurrent calls and streams on each connection', { timeout: 500
   protocolVersion = NaN
   await assert.rejects(createTrussClient(options), /invalid node.info/i)
   await assert.rejects(createTrussClient({ ...options, token: 'wrong' }), { code: 'UNAUTHORIZED' })
+})
+
+test('a shared handshake respects individual aborts and deadlines', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const started = new AbortController()
+  const release = new AbortController()
+  const writes: string[] = []
+  let probes = 0
+  let streams = 0
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': async () => {
+        probes++
+        started.abort()
+        await once(release.signal, 'abort')
+        return {
+          nodeId: 'peer', name: 'peer', fingerprint: 'key', startedAt: '',
+          capabilities: [], executors: [], protocolVersion: 1
+        }
+      },
+      'workspace.delete': ({ workspaceId }) => {
+        writes.push(workspaceId)
+        return { deleted: true }
+      },
+      'events.subscribe': async () => { streams++ }
+    }
+  })
+  await server.start()
+  const client = new TrussClient({ endpoint: `ws://127.0.0.1:${server.wsPort}`, token })
+  t.after(async () => {
+    release.abort()
+    await client.close()
+    await server.stop()
+  })
+  const ready = once(started.signal, 'abort')
+  const survivor = client.workspaces.delete('keep')
+  await ready
+  const controller = new AbortController()
+  const options = { signal: controller.signal }
+  const stream = client.events.subscribe({}, options)[Symbol.asyncIterator]().next()
+  const aborted = assert.rejects(
+    client.rpc.call('workspace.delete', { workspaceId: 'abort' }, options), /aborted/
+  )
+  controller.abort()
+  const timeout = { timeoutMs: 40 }
+  await Promise.all([
+    aborted,
+    assert.rejects(client.rpc.call('workspace.delete', { workspaceId: 'late' }, timeout), /timed out/),
+    assert.rejects(client.events.subscribe({}, timeout)[Symbol.asyncIterator]().next(), /timed out/)
+  ])
+  assert.equal((await stream).done, true)
+  release.abort()
+  await survivor
+  assert.deepEqual([probes, writes, streams], [1, ['keep'], 0])
+})
+
+test('an RPC deadline includes the shared handshake wait', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const started = new AbortController()
+  const release = new AbortController()
+  const writes: string[] = []
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': async () => {
+        started.abort()
+        await once(release.signal, 'abort')
+        return {
+          nodeId: 'peer', name: 'peer', fingerprint: 'key', startedAt: '',
+          capabilities: [], executors: [], protocolVersion: 1
+        }
+      },
+      'workspace.delete': async ({ workspaceId }, { signal }) => {
+        writes.push(workspaceId)
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve()
+          signal.addEventListener('abort', () => resolve(), { once: true })
+          setTimeout(resolve, 1000).unref()
+        })
+        return { deleted: true }
+      }
+    }
+  })
+  await server.start()
+  const client = new TrussClient({ endpoint: `ws://127.0.0.1:${server.wsPort}`, token })
+  t.after(async () => {
+    release.abort()
+    await client.close()
+    await server.stop()
+  })
+  const ready = once(started.signal, 'abort')
+  const callStarted = performance.now()
+  const call = assert.rejects(
+    client.rpc.call('workspace.delete', { workspaceId: 'budget' }, { timeoutMs: 300 }), /timed out/
+  )
+  await ready
+  await delay(200)
+  release.abort()
+  await call
+  assert.ok(performance.now() - callStarted < 400)
+  assert.deepEqual(writes, ['budget'])
 })

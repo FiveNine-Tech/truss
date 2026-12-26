@@ -133,13 +133,45 @@ export class TrussRpcClient {
     this.failAllPending(new TrussRpcError('CANCELLED', 'Client connection closed'))
   }
 
+  // Each caller can stop waiting without cancelling the shared handshake.
+  private async waitForConnection(
+    method: string,
+    signal: AbortSignal | undefined,
+    timeoutMs: number
+  ): Promise<number> {
+    if (signal?.aborted) throw new TrussRpcError('CANCELLED', `RPC call ${method} aborted`)
+    const deadline = performance.now() + timeoutMs
+    const expired = () => new TrussRpcError('CANCELLED', `RPC call ${method} timed out after ${timeoutMs}ms`)
+    let timer: NodeJS.Timeout | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      await new Promise<void>((resolve, reject) => {
+        onAbort = () => reject(new TrussRpcError('CANCELLED', `RPC call ${method} aborted`))
+        signal?.addEventListener('abort', onAbort, { once: true })
+        if (timeoutMs > 0) timer = setTimeout(() => reject(expired()), timeoutMs)
+        this.connect().then(resolve, reject)
+      })
+      if (!this.connected) throw new TrussRpcError('PEER_UNAVAILABLE', 'Connection closed')
+      if (timeoutMs <= 0) return timeoutMs
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) throw expired()
+      return remaining
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (onAbort) signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
   async call<M extends UnaryRpcMethodName>(
     method: M,
     params?: RpcParamsInput<M>,
     options?: { signal?: AbortSignal; timeoutMs?: number }
   ): Promise<RpcResult<M>> {
     if (!this.connected) {
-      await this.connect()
+      const timeoutMs = await this.waitForConnection(
+        method, options?.signal, options?.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000
+      )
+      return this.request(method, params, { ...options, timeoutMs })
     }
     return this.request(method, params, options)
   }
@@ -154,8 +186,10 @@ export class TrussRpcClient {
 
     return await new Promise<RpcResult<M>>((resolve, reject) => {
       const onAbort = (): void => {
+        const pending = this.pendingUnary.get(id)
+        if (pending?.timer) clearTimeout(pending.timer)
         this.pendingUnary.delete(id)
-        this.sendWireFrame({ kind: 'cancel', id })
+        if (pending) this.sendWireFrame({ kind: 'cancel', id })
         reject(new TrussRpcError('CANCELLED', `RPC call ${method} aborted`))
       }
 
@@ -202,13 +236,20 @@ export class TrussRpcClient {
   subscribe<M extends StreamingRpcMethodName>(
     method: M,
     params?: RpcParamsInput<M>,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; timeoutMs?: number }
   ): AsyncIterable<RpcStreamChunk<M>> {
     const client = this
     return {
       async *[Symbol.asyncIterator](): AsyncIterator<RpcStreamChunk<M>> {
         if (!client.connected) {
-          await client.connect()
+          try {
+            await client.waitForConnection(
+              method, options?.signal, options?.timeoutMs ?? client.options.defaultTimeoutMs ?? 30_000
+            )
+          } catch (error) {
+            if (options?.signal?.aborted) return
+            throw error
+          }
         }
         const id = randomUUID()
         const queue: RpcStreamChunk<M>[] = []

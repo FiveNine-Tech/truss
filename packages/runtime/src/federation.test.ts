@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -324,3 +325,49 @@ test('an incompatible replacement leaves no routable peer', async (t) => {
   await assert.rejects(runtime.federation.connectPeer(options), /invalid node.info/i)
   assert.equal(runtime.federation.resolvePeer('test'), null)
 })
+
+for (const replacement of ['compatible', 'incompatible', 'shutdown']) {
+  test(`pending peer cannot register after ${replacement} replacement`, { timeout: 5000 }, async (t) => {
+    const runtime = new TrussRuntime({ name: 'local' })
+    const token = 'test'
+    const started = new AbortController()
+    const release = new AbortController()
+    const server = new TrussRpcServer({
+      token,
+      ws: { port: 0 },
+      handlers: {
+        'node.info': async () => {
+          const first = !started.signal.aborted
+          if (first) {
+            started.abort()
+            await once(release.signal, 'abort')
+          }
+          return {
+            ...runtime.getNodeInfo(),
+            nodeId: first ? 'old' : 'new',
+            executors: ['test'],
+            protocolVersion: !first && replacement === 'incompatible' ? 2 : 1
+          }
+        }
+      }
+    })
+    await server.start()
+    t.after(async () => {
+      release.abort()
+      await runtime.close()
+      await server.stop()
+    })
+    const options = { url: `ws://127.0.0.1:${server.wsPort}`, token }
+    const ready = once(started.signal, 'abort')
+    const old = assert.rejects(runtime.federation.connectPeer(options))
+    await ready
+    if (replacement === 'shutdown') await runtime.federation.closeAll()
+    else if (replacement === 'compatible') await runtime.federation.connectPeer(options)
+    else await assert.rejects(runtime.federation.connectPeer(options), /RPC protocol version/)
+    release.abort()
+    await old
+    const expected = replacement === 'compatible' ? ['new'] : []
+    assert.deepEqual(runtime.federation.listPeers().map((peer) => peer.nodeId), expected)
+    assert.equal(runtime.federation.resolvePeer('test')?.record.nodeId, expected[0])
+  })
+}
