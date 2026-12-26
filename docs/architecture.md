@@ -69,6 +69,8 @@ Only one `TrussRuntime` can own a persistent data directory on a local filesyste
 
 Ephemeral runtimes and direct `TrussStore` connections bypass this lock. Network filesystems and concurrent daemons that ignore the lock are unsupported.
 
+The store tracks the schema of `truss.sqlite` with SQLite’s `user_version`. Version 1 preserves the unversioned 0.1.0 tables and creates any missing tables. Schema changes and version updates commit together. A newer schema stops startup before the store changes journal mode.
+
 Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`, and `Event` is durably persisted in SQLite (`node:sqlite` in WAL mode):
 
 - Tasks start `pending` and transition to `ready` once every task in `dependsOn` reaches `succeeded`.
