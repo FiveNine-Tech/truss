@@ -74,10 +74,13 @@ export class TrussRuntime {
             ? ` (${context.event.code}: ${context.event.message})`
             : ''
           const detail = error instanceof Error ? error.message : String(error)
-          this.orchestrator.reportDispatchError(
-            context.dispatchId,
+          const message =
             `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${detail}`
-          )
+          if (context.event.type === 'completed' || context.event.type === 'failed') {
+            this.orchestrator.reportDispatchError(context.dispatchId, message)
+          } else {
+            process.emitWarning(message)
+          }
         }
       })
 

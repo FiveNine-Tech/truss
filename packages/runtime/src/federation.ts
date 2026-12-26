@@ -193,10 +193,14 @@ export class FederationManager {
     let receivedTerminal = false
     let unknownReported = false
     const deliver = (event: WorkerEvent): void => {
+      const context = { dispatchId: params.dispatchId, event, nodeId }
       try {
-        onEvent(event, nodeId)
+        const result: unknown = onEvent(event, nodeId)
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).catch((error: unknown) => this.reportCallbackError(error, context))
+        }
       } catch (error) {
-        this.reportCallbackError(error, { dispatchId: params.dispatchId, event, nodeId })
+        this.reportCallbackError(error, context)
       }
     }
     const failUnknown = (detail: string): void => {
@@ -254,15 +258,33 @@ export class FederationManager {
   }
 
   private reportCallbackError(error: unknown, context: DispatchCallbackErrorContext): void {
-    if (this.callbacks.onDispatchCallbackError) {
+    const hook = this.callbacks.onDispatchCallbackError
+    if (hook) {
       try {
-        this.callbacks.onDispatchCallbackError(error, context)
+        const result: unknown = hook(error, context)
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).catch((hookError: unknown) => {
+            this.warnCallbackFailure(error, context, hookError)
+          })
+        }
         return
       } catch (hookError) {
-        process.emitWarning(
-          `Dispatch ${context.dispatchId} callback error handler failed: ${errorMessage(hookError)}`
-        )
+        this.warnCallbackFailure(error, context, hookError)
+        return
       }
+    }
+    this.warnCallbackFailure(error, context)
+  }
+
+  private warnCallbackFailure(
+    error: unknown,
+    context: DispatchCallbackErrorContext,
+    hookError?: unknown
+  ): void {
+    if (hookError !== undefined) {
+      process.emitWarning(
+        `Dispatch ${context.dispatchId} callback error handler failed: ${errorMessage(hookError)}`
+      )
     }
     const cause = context.event.type === 'failed'
       ? ` (${context.event.code}: ${context.event.message})`

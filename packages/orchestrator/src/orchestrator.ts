@@ -285,10 +285,10 @@ export class TrussOrchestrator {
           } catch (error) {
             ended = terminal
             const reason = error instanceof Error ? error.message : String(error)
-            this.reportSettlementError(
-              dispatchId,
-              `Dispatch ${dispatchId} ${event.type} delivery failed${detail}: ${reason}`
-            )
+            const message = `Dispatch ${dispatchId} ${event.type} delivery failed${detail}: ${reason}`
+            // Nonterminal notification faults must not poison later settlement.
+            if (terminal) this.reportSettlementError(dispatchId, message)
+            else process.emitWarning(message)
             return
           }
           void this.handleWorkerEvent(
