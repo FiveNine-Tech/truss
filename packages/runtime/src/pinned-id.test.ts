@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -10,8 +10,17 @@ interface Host extends TrussRuntime {
   starts: string[]
 }
 
-function createHost(label: string, name: string, dataDir?: string): Host {
-  const runtime = new TrussRuntime({ name, ...(dataDir ? { dataDir } : {}) })
+function createHost(
+  label: string,
+  name: string,
+  dataDir?: string,
+  capabilities?: readonly string[]
+): Host {
+  const runtime = new TrussRuntime({
+    name,
+    ...(dataDir ? { dataDir } : {}),
+    ...(capabilities ? { capabilities } : {})
+  })
   const starts: string[] = []
   const host = Object.assign(runtime, { starts })
   runtime.registerExecutor({
@@ -25,11 +34,28 @@ function createHost(label: string, name: string, dataDir?: string): Host {
   return host
 }
 
-function fixture(t: TestContext, coordinatorName: string) {
+function fixture(
+  t: TestContext,
+  coordinatorName: string,
+  options: {
+    bNodeId?: string
+    aCapabilities?: readonly string[]
+    bCapabilities?: readonly string[]
+  } = {}
+) {
   const dataDir = mkdtempSync(join(tmpdir(), 'truss-pinned-id-'))
+  const bDataDir = join(dataDir, 'b')
+  if (options.bNodeId) {
+    mkdirSync(bDataDir, { recursive: true })
+    writeFileSync(
+      join(bDataDir, 'identity.json'),
+      JSON.stringify({ ...generateNodeIdentity(), nodeId: options.bNodeId }),
+      { mode: 0o600 }
+    )
+  }
   let coordinator = createHost('C', coordinatorName, dataDir)
-  const a = createHost('A', 'a')
-  const b = createHost('B', 'b')
+  const a = createHost('A', 'a', undefined, options.aCapabilities)
+  const b = createHost('B', 'b', options.bNodeId ? bDataDir : undefined, options.bCapabilities)
   t.after(async () => {
     await coordinator.close()
     await a.close()
@@ -63,7 +89,7 @@ function fixture(t: TestContext, coordinatorName: string) {
       db.close()
     }
   }
-  async function run(node: string) {
+  async function run(node: string, requiredCapabilities: string[] = []) {
     coordinator.starts.length = 0
     a.starts.length = 0
     b.starts.length = 0
@@ -71,7 +97,12 @@ function fixture(t: TestContext, coordinatorName: string) {
       workspaceId: workspace.id,
       metadata: {},
       tasks: [{
-        id: 'task', executorKind: 'probe', input: {}, dependsOn: [], maxRetries: 0, target: { node }
+        id: 'task',
+        executorKind: 'probe',
+        input: {},
+        dependsOn: [],
+        maxRetries: 0,
+        target: { node, requiredCapabilities }
       }]
     })
     const read = () => coordinator.store.getTask(run.id, 'task')
@@ -98,6 +129,89 @@ test('generated node IDs use the reserved exact-match format', () => {
     assert.equal(isNodeId(value), value === 'node_12345678-abc', value)
   }
 })
+
+for (const aliasFirst of [false, true]) {
+  test(`custom node IDs resolve exactly and stay reserved for the session (alias first: ${aliasFirst})`, async (t) => {
+    const { a, b, getCoordinator, listen, run } = fixture(t, 'home', {
+      bNodeId: 'worker-42',
+      aCapabilities: ['gpu']
+    })
+    const connectA = await listen(a)
+    const connectB = await listen(b)
+    const bId = b.identity.nodeId
+    assert.equal(bId, 'worker-42')
+
+    if (aliasFirst) {
+      await connectA(bId)
+      const beforeContact = await run(bId)
+      // The shared target field cannot distinguish an unseen custom ID from this name.
+      assert.equal(beforeContact.task.status, 'succeeded')
+      assert.equal(beforeContact.task.assignedNodeId, a.identity.nodeId)
+      assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], ['A'], []])
+      assert.deepEqual(beforeContact.rows, [{ node_id: a.identity.nodeId, status: 'succeeded' }])
+      await connectB('unique')
+    } else {
+      await connectB('unique')
+      const only = await run(bId)
+      assert.equal(only.task.status, 'succeeded')
+      assert.equal(only.task.assignedNodeId, bId)
+      assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], ['B']])
+      assert.deepEqual(only.rows, [{ node_id: bId, status: 'succeeded' }])
+      await connectA(bId)
+    }
+
+    const pinned = await run(bId)
+    assert.equal(pinned.task.status, 'succeeded')
+    assert.equal(pinned.task.assignedNodeId, bId)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], ['B']])
+    assert.deepEqual(pinned.rows, [{ node_id: bId, status: 'succeeded' }])
+
+    const alias = await run('unique')
+    assert.equal(alias.task.status, 'succeeded')
+    assert.equal(alias.task.assignedNodeId, bId)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], ['B']])
+
+    const missing = await run(bId, ['gpu'])
+    assert.equal(missing.task.status, 'failed')
+    assert.equal(missing.task.assignedNodeId, null)
+    assert.match(missing.task.error ?? '', /lacks capabilities \[gpu\]/)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], []])
+    assert.deepEqual(missing.rows, [{ node_id: '', status: 'failed' }])
+
+    await connectA('same')
+    await connectB('same')
+    const ambiguous = await run('same')
+    assert.equal(ambiguous.task.status, 'failed')
+    assert.equal(ambiguous.task.assignedNodeId, null)
+    assert.match(ambiguous.task.error ?? '', /Ambiguous node name "same"/)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], []])
+    assert.deepEqual(ambiguous.rows, [{ node_id: '', status: 'failed' }])
+
+    await connectA(bId)
+    await getCoordinator().federation.disconnectPeer(bId)
+    const disconnected = await run(bId)
+    assert.equal(disconnected.task.status, 'failed')
+    assert.equal(disconnected.task.assignedNodeId, null)
+    assert.match(disconnected.task.error ?? '', /not connected/)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], []])
+    assert.deepEqual(disconnected.rows, [{ node_id: '', status: 'failed' }])
+
+    await connectB('unique')
+    const reconnected = await run(bId)
+    assert.equal(reconnected.task.status, 'succeeded')
+    assert.equal(reconnected.task.assignedNodeId, bId)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], ['B']])
+
+    await getCoordinator().federation.closeAll()
+    await connectA(bId)
+    const closed = await run(bId)
+    assert.equal(closed.task.status, 'failed')
+    assert.equal(closed.task.assignedNodeId, null)
+    assert.match(closed.task.error ?? '', /not connected/)
+    assert.deepEqual([getCoordinator().starts, a.starts, b.starts], [[], [], []])
+    assert.deepEqual(closed.rows, [{ node_id: '', status: 'failed' }])
+  })
+}
 
 test('unseen generated IDs never fall back to a connected alias across trust and restart', async (t) => {
   const { a, b, getCoordinator, restartCoordinator, listen, run } = fixture(t, 'home')

@@ -21,6 +21,8 @@ export interface FederationCallbacks {
 
 export class FederationManager {
   private readonly peers = new Map<string, ConnectedPeer>()
+  // Session-known IDs stay reserved after disconnect or closeAll.
+  private readonly knownNodeIds = new Set<string>()
   private readonly callbacks: FederationCallbacks
 
   constructor(callbacks: FederationCallbacks = {}) {
@@ -69,6 +71,7 @@ export class FederationManager {
       }
     })
 
+    this.knownNodeIds.add(record.nodeId)
     this.peers.set(record.nodeId, { record, client })
     this.callbacks.onPeerConnected?.(record)
     return record
@@ -93,10 +96,8 @@ export class FederationManager {
     const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
       const node = target.node
-      let exact: ConnectedPeer | undefined
-      if (isNodeId(node)) {
-        exact = this.peers.get(node)
-      } else {
+      let exact = this.peers.get(node)
+      if (!exact && !this.knownNodeIds.has(node) && !isNodeId(node)) {
         const aliases = connected.filter((peer) => peer.record.name === node)
         if (aliases.length > 1 || (aliases.length && node === localName)) {
           throw new TrussRpcError('PEER_UNAVAILABLE', `Ambiguous node name "${node}". Use a node ID.`)
