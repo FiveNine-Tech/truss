@@ -434,7 +434,7 @@ for (const trigger of [
   })
 }
 
-for (const fault of ['finish', 'diagnostic', 'worker.event']) {
+for (const fault of ['finish', 'diagnostic', 'worker.event', 'cancellation']) {
   test(`a terminal worker rejects fresh input after a failed ${fault} write`, async (t) => {
     const { runtime, orchestrator, store, db, start, rows } = fixture(t)
     let finish!: () => void
@@ -456,6 +456,7 @@ for (const fault of ['finish', 'diagnostic', 'worker.event']) {
     if (fault === 'diagnostic') {
       db.exec('CREATE TRIGGER diag BEFORE UPDATE OF error ON tasks BEGIN SELECT RAISE(IGNORE); END')
     }
+    if (fault === 'cancellation') await orchestrator.cancelRun(run.id)
     finish()
     await setImmediate()
     const task = store.getTask(run.id, 'a')

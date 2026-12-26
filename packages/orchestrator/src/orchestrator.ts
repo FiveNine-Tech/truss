@@ -351,12 +351,11 @@ export class TrussOrchestrator {
         },
         (event, eventNodeId) => {
           try {
-            if (!place(eventNodeId)) return
             const terminal = event.type === 'completed' || event.type === 'failed'
-            if (terminal) {
-              ended = true
-              this.activeHandles.delete(dispatchId)
-            }
+            // Even a prior write fault that blocks placement cannot keep input open.
+            if (terminal) this.activeHandles.delete(dispatchId)
+            if (!place(eventNodeId)) return
+            ended = terminal
             void this.handleWorkerEvent(
               run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event
             ).catch((error) => {
