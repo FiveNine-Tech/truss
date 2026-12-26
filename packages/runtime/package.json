@@ -19,6 +19,7 @@
   "dependencies": {
     "@truss/orchestrator": "workspace:*",
     "@truss/protocol": "workspace:*",
-    "@truss/transport": "workspace:*"
+    "@truss/transport": "workspace:*",
+    "fs-native-extensions": "1.6.0"
   }
 }
