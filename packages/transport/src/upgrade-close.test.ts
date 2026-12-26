@@ -21,6 +21,8 @@ interface Upgrade {
 interface TestServer {
   endpoint: string
   upgrades: Upgrade[]
+  requests: string[]
+  connections(): number
   setHang(value: boolean): void
   lateUpgrade(upgrade: Upgrade): void
   stop(): Promise<void>
@@ -63,8 +65,10 @@ async function startServer(): Promise<TestServer> {
   const httpServer = createServer()
   const wss = new WebSocketServer({ noServer: true })
   const upgrades: Upgrade[] = []
+  const requests: string[] = []
   const sockets = new Set<Duplex>()
   let hang = false
+  let connectionCount = 0
 
   httpServer.on('upgrade', (req, socket, head) => {
     sockets.add(socket)
@@ -86,6 +90,7 @@ async function startServer(): Promise<TestServer> {
   })
 
   wss.on('connection', (ws) => {
+    const connectionId = ++connectionCount
     ws.on('message', (raw) => {
       const frame = JSON.parse(raw.toString()) as {
         kind?: string
@@ -93,6 +98,7 @@ async function startServer(): Promise<TestServer> {
         method?: string
       }
       if (frame.kind !== 'request' || !frame.id) return
+      requests.push(`${connectionId}:${frame.method}`)
       const reply = (result: unknown, stream = false): void => {
         if (ws.readyState !== ws.OPEN) return
         ws.send(JSON.stringify(
@@ -126,6 +132,8 @@ async function startServer(): Promise<TestServer> {
   return {
     endpoint: `ws://127.0.0.1:${port}`,
     upgrades,
+    requests,
+    connections: () => connectionCount,
     setHang(value) {
       hang = value
     },
@@ -190,18 +198,39 @@ test('repeated close during a stalled upgrade is idempotent', { timeout: 5000 },
   const server = await startServer()
   server.setHang(true)
   t.after(() => server.stop())
-  const client = new TrussRpcClient({ endpoint: server.endpoint, token: 'test' })
+  const client = new TrussRpcClient(
+    { endpoint: server.endpoint, token: 'test', defaultTimeoutMs: 0 },
+    'sdk'
+  )
   t.after(() => client.close())
 
+  const idle = outcome(client.close())
   const connecting = outcome(client.connect())
-  await waitForUpgrades(server, 1)
-  const upgrade = server.upgrades[0]!
+  const call = outcome(client.call('workspace.list'))
+  const stream = outcome(client.subscribe('events.subscribe')[Symbol.asyncIterator]().next())
+  const second = outcome(client.close())
 
+  assert.equal((await within(idle)).status, 'fulfilled')
+  assert.equal((await within(second)).status, 'fulfilled')
+  for (const result of [await within(connecting), await within(call), await within(stream)]) {
+    assert.equal(result.status, 'rejected')
+    assert.equal((result.error as { code?: string }).code, 'CANCELLED')
+    assert.match((result.error as Error).message, /Connection closed/)
+  }
+  await delay(20)
+  for (const upgrade of server.upgrades) {
+    await within(upgrade.ended)
+    assert.equal(upgrade.socket.readableEnded, true)
+  }
+
+  const pending = outcome(client.connect())
+  await waitForUpgrades(server, server.upgrades.length + 1)
+  const upgrade = server.upgrades.at(-1)!
   await within(Promise.all([client.close(), client.close()]))
   await within(client.close())
   await within(upgrade.ended)
   assert.equal(upgrade.socket.readableEnded, true)
-  const result = await within(connecting)
+  const result = await within(pending)
   assert.equal(result.status, 'rejected')
   assert.equal((result.error as { code?: string }).code, 'CANCELLED')
 })
@@ -247,6 +276,59 @@ test('normal connections close and reconnect sequentially', { timeout: 5000 }, a
     await within(client.close())
     assert.equal(client.isConnected, false)
   }
+})
+
+test('reconnect without waiting for close keeps the replacement connection', { timeout: 5000 }, async (t) => {
+  const server = await startServer()
+  server.setHang(true)
+  t.after(() => server.stop())
+  const client = new TrussRpcClient({ endpoint: server.endpoint, token: 'test' }, 'sdk')
+  t.after(() => client.close())
+
+  const old = [
+    outcome(client.connect()),
+    outcome(client.call('workspace.list')),
+    outcome(client.subscribe('events.subscribe')[Symbol.asyncIterator]().next())
+  ]
+  await waitForUpgrades(server, 1)
+  const first = server.upgrades[0]!
+  server.setHang(false)
+
+  const closing = outcome(client.close())
+  const replacement = outcome(client.connect())
+  const newCall = outcome(client.call('workspace.list'))
+  const newStream = outcome(client.subscribe('events.subscribe')[Symbol.asyncIterator]().next())
+
+  for (const result of await within(Promise.all(old))) {
+    assert.equal(result.status, 'rejected')
+    assert.equal((result.error as { code?: string }).code, 'CANCELLED')
+    assert.match((result.error as Error).message, /Connection closed/)
+  }
+  assert.equal((await within(closing)).status, 'fulfilled')
+  assert.equal((await within(replacement)).status, 'fulfilled')
+  const callResult = await within(newCall)
+  assert.equal(callResult.status, 'fulfilled')
+  assert.deepEqual(callResult.value, { workspaces: [] })
+  const streamResult = await within(newStream)
+  assert.equal(streamResult.status, 'fulfilled')
+  assert.equal((streamResult.value as { done?: boolean }).done, true)
+
+  await within(first.ended)
+  assert.equal(first.socket.readableEnded, true)
+  assert.equal(server.upgrades.length, 2)
+  assert.equal(server.connections(), 1)
+  assert.deepEqual([...server.requests].sort(), [
+    '1:events.subscribe',
+    '1:node.info',
+    '1:workspace.list'
+  ])
+
+  // A late upgrade and stale callbacks on the old socket must not disrupt the replacement.
+  server.lateUpgrade(first)
+  await delay(30)
+  assert.equal(client.isConnected, true)
+  assert.deepEqual(await within(client.call('workspace.list')), { workspaces: [] })
+  assert.equal(server.connections(), 1)
 })
 
 test('sequential reconnect succeeds after closing a stalled upgrade', { timeout: 5000 }, async (t) => {
