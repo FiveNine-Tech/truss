@@ -6,7 +6,11 @@ import { validateTaskDag } from '@truss/orchestrator'
 import { createMockWorkersPlugin } from '@truss/runtime'
 import { createTrussClient } from '@truss/sdk'
 
-const task = TaskSpecSchema.parse({ id: 'smoke', executorKind: 'mock.worker' })
+const task = TaskSpecSchema.parse({
+  id: 'smoke',
+  executorKind: 'mock.worker',
+  target: { node: { id: process.argv[2] } }
+})
 validateTaskDag([task])
 assert(createMockWorkersPlugin().executors?.some(worker => worker.kind === task.executorKind))
 
