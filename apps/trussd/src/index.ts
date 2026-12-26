@@ -57,6 +57,15 @@ const server = await runtime.listen({
   ...(values.socket ? { socketPath: values.socket } : {})
 })
 
+const shutdown = async (signal: string): Promise<void> => {
+  console.error(`Received ${signal}, shutting down trussd...`)
+  await runtime.close()
+  process.exit(0)
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'))
+process.on('SIGTERM', () => void shutdown('SIGTERM'))
+
 const info = runtime.getNodeInfo()
 console.log(
   JSON.stringify(
@@ -75,12 +84,3 @@ console.log(
     2
   )
 )
-
-const shutdown = async (signal: string): Promise<void> => {
-  console.error(`Received ${signal}, shutting down trussd...`)
-  await runtime.close()
-  process.exit(0)
-}
-
-process.on('SIGINT', () => void shutdown('SIGINT'))
-process.on('SIGTERM', () => void shutdown('SIGTERM'))

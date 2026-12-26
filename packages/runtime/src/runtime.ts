@@ -1,6 +1,5 @@
 import { once } from 'node:events'
 import { join } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
 import {
   RPC_PROTOCOL_VERSION,
   type Artifact,
@@ -47,7 +46,7 @@ export class TrussRuntime {
   private readonly executors = new Map<string, WorkerExecutor>()
   private readonly plugins: TrussPlugin[] = []
   private readonly hostedDispatches = new Map<string, WorkerHandle>()
-  private readonly ownership?: DatabaseSync
+  private readonly releaseOwnership?: () => void
   private starting?: Promise<void>
   private closing?: Promise<void>
   private server: TrussRpcServer | null = null
@@ -56,7 +55,7 @@ export class TrussRuntime {
     this.name = options.name
     this.capabilities = [...(options.capabilities ?? [])]
     const dataDir = options.dataDir && options.dataDir !== ':memory:' ? options.dataDir : undefined
-    if (dataDir) this.ownership = acquireOwnership(dataDir)
+    if (dataDir) this.releaseOwnership = acquireOwnership(dataDir)
     let store: TrussStore | undefined
     try {
       this.identity = loadOrCreateNodeIdentity(dataDir)
@@ -89,7 +88,7 @@ export class TrussRuntime {
       }
     } catch (error) {
       store?.close()
-      this.ownership?.close()
+      this.releaseOwnership?.()
       throw error
     }
   }
@@ -323,7 +322,7 @@ export class TrussRuntime {
       await server.stop()
     }
     this.store.close()
-    this.ownership?.close()
+    this.releaseOwnership?.()
   }
 
   private async dispatchTask(

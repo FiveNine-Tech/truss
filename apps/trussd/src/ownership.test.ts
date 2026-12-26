@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { TrussRuntime } from '@truss/runtime'
 
 function launch(t: TestContext, dir: string, port = '0') {
   const child = spawn(process.execPath, [
@@ -77,5 +78,30 @@ test('one daemon owns a local directory across aliases and restarts', { timeout:
     await other.stop('SIGTERM')
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('reading the lock in the owner process preserves exclusion', { timeout: 20000 }, async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'truss-read-'))
+  const owner = new TrussRuntime({ name: 'embedded', dataDir })
+  try {
+    await owner.listen({ ws: { port: 0 }, token: 'test-secret' })
+    const lock = join(dataDir, 'runtime-lock.sqlite')
+    const inode = statSync(lock).ino
+    await launch(t, dataDir).rejected(/already owned/)
+    readFileSync(lock)
+    assert.equal(statSync(lock).ino, inode)
+    await launch(t, dataDir).rejected(/already owned/)
+    await owner.close()
+
+    const next = launch(t, dataDir)
+    assert.equal((await next.ready)?.nodeId, owner.identity.nodeId)
+    await next.stop('SIGKILL')
+    const last = launch(t, dataDir)
+    assert.equal((await last.ready)?.nodeId, owner.identity.nodeId)
+    await last.stop('SIGTERM')
+  } finally {
+    await owner.close()
+    rmSync(dataDir, { recursive: true, force: true })
   }
 })
