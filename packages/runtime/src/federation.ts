@@ -120,9 +120,9 @@ export class FederationManager {
 
     const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
-      const node = target.node
+      const node = typeof target.node === 'string' ? target.node : target.node.id
       let exact = this.peers.get(node)
-      if (!exact && !this.knownNodeIds.has(node) && !isNodeId(node)) {
+      if (typeof target.node === 'string' && !exact && !this.knownNodeIds.has(node) && !isNodeId(node)) {
         const aliases = connected.filter((peer) => peer.record.name === node)
         if (aliases.length > 1 || (aliases.length && node === localName)) {
           throw new TrussRpcError('PEER_UNAVAILABLE', `Ambiguous node name "${node}". Use a node ID.`)
@@ -131,7 +131,7 @@ export class FederationManager {
         exact = aliases[0]
       }
       if (exact?.record.status !== 'connected') {
-        throw new TrussRpcError('PEER_UNAVAILABLE', `Requested peer node not connected: ${target.node}`)
+        throw new TrussRpcError('PEER_UNAVAILABLE', `Requested peer node not connected: ${node}`)
       }
       if (!exact.record.executors.includes(executorKind)) {
         throw new TrussRpcError(
