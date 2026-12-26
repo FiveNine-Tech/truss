@@ -7,6 +7,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcClient, TrussRpcError } from '@truss/transport'
 import type { DispatchStartParams } from '@truss/orchestrator'
+import { isNodeId } from './identity.js'
 
 interface ConnectedPeer {
   record: PeerNode
@@ -20,8 +21,6 @@ export interface FederationCallbacks {
 
 export class FederationManager {
   private readonly peers = new Map<string, ConnectedPeer>()
-  // A disconnected node's ID must not become another peer's alias.
-  private readonly knownNodeIds = new Set<string>()
   private readonly callbacks: FederationCallbacks
 
   constructor(callbacks: FederationCallbacks = {}) {
@@ -70,7 +69,6 @@ export class FederationManager {
       }
     })
 
-    this.knownNodeIds.add(record.nodeId)
     this.peers.set(record.nodeId, { record, client })
     this.callbacks.onPeerConnected?.(record)
     return record
@@ -95,8 +93,10 @@ export class FederationManager {
     const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
       const node = target.node
-      let exact = this.peers.get(node)
-      if (!this.knownNodeIds.has(node)) {
+      let exact: ConnectedPeer | undefined
+      if (isNodeId(node)) {
+        exact = this.peers.get(node)
+      } else {
         const aliases = connected.filter((peer) => peer.record.name === node)
         if (aliases.length > 1 || (aliases.length && node === localName)) {
           throw new TrussRpcError('PEER_UNAVAILABLE', `Ambiguous node name "${node}". Use a node ID.`)

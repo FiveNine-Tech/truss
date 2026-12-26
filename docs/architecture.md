@@ -77,7 +77,7 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - If `gateBefore` is true, a `ready` task opens a `Gate` (`awaiting_gate`) until an external client resolves it.
 - `target.node` pins a task to one node. Automatic placement prefers a matching local executor, then a connected peer. Both routes require every `target.requiredCapabilities` entry. The execution host checks task and executor requirements before starting work, even if the peer advertisement is stale.
 - Upgrade both nodes for host-side task capability checks. Older senders omit task requirements from `federation.dispatch`, and older receivers ignore the new `requiredCapabilities` field.
-- `local` always selects the coordinator. Node IDs take precedence over names, even after a peer disconnects during the session. A name must uniquely identify the coordinator or one connected peer.
+- `local` always selects the coordinator. A target matching the generated ID format (`node_` plus 8 lowercase hex digits, `-`, 3 lowercase hex digits) is always an ID: it selects only the coordinator or connected peer with that exact ID, and an unknown or disconnected ID fails without trying names. Any other target string is a name and must uniquely identify the coordinator or one connected peer.
 - Workers emit structured `WorkerEvent`s (`log`, `progress`, `message`, `artifact`, `question`, `completed`, `failed`).
 - Downstream workers receive all artifacts from each dependency’s final successful dispatch after any required approval. Earlier drafts remain available through `artifact.list`.
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
