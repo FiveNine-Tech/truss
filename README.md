@@ -102,10 +102,11 @@ pnpm build
 pnpm test
 ```
 
-`pnpm test` requires the runtime federation suite and runs compiled
-`dist/**/*.test.js` files in packages and apps. Add tests under `src/` as
-`*.test.ts` and rebuild before testing. If output is missing or stale,
-run `pnpm clean && pnpm build`. Run the demo separately.
+`pnpm test` runs the test runner checks and compiled `dist/**/*.test.js` files
+in packages and apps. At least one test in the runtime federation suite must
+run. Skips and TODOs do not count. Add `*.test.ts` files under `src/` and
+rebuild before testing. Run `pnpm clean && pnpm build` after removing tests,
+restoring files with old timestamps or finding stale output. Run the demo separately.
 
 ### Run the Cross-Node Federation Demo
 
