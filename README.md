@@ -102,6 +102,12 @@ pnpm build
 pnpm test
 ```
 
+`pnpm test` runs the test runner checks and compiled `dist/**/*.test.js` files
+in packages and apps. At least one test in the runtime federation suite must
+run. Skips and TODOs do not count. Add `*.test.ts` files under `src/` and
+rebuild before testing. Run `pnpm clean && pnpm build` after removing tests,
+restoring files with old timestamps or finding stale output. Run the demo separately.
+
 ### Run the Cross-Node Federation Demo
 
 Starts two independent headless `trussd` nodes (`local-coordinator` and `remote-gpu-node`), pairs them over WebSocket, submits a 4-task DAG that dispatches parallel workers to the remote node, pauses at a human Decision Gate, approves it, and converges:
