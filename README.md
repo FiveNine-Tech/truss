@@ -140,12 +140,22 @@ The script checks four-part CSV validation, review revision, restart and cursor 
 
 ### Run a Standalone `trussd` Node & Query via CLI
 
+Pass the auth token explicitly with `--token` / `TRUSS_TOKEN`, or omit it to let
+`trussd` generate one. A generated token is written to an owner-only `token`
+file in the data directory (or a private temporary directory for an ephemeral
+node), and the readiness JSON reports its path as `tokenFile`. Readiness, logs,
+connection output and errors never include the token value.
+
 ```bash
 # Terminal 1: start a headless node with built-in mock workers enabled
-pnpm --filter @truss/trussd start -- --name local-node --port 7420 --token dev-secret --mock-workers
+# Omit --token to receive a generated token through the readiness tokenFile path.
+pnpm --filter @truss/trussd start -- --name local-node --port 7420 --data-dir .truss/node --mock-workers
 
-# Terminal 2: inspect node info via truss-cli
-pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420 --token dev-secret
+# Terminal 2: read the generated token file from the data directory
+TRUSS_TOKEN="$(cat .truss/node/token)" pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
+
+# Explicit tokens remain available through --token or TRUSS_TOKEN
+TRUSS_TOKEN=dev-secret pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
 ```
 
 ---

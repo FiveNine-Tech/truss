@@ -14,9 +14,11 @@ third-party dependencies. Registry access for `@truss` is disabled.
 
 A strict NodeNext consumer compiles against the five libraries' installed
 declarations. The script starts the installed `trussd` on an ephemeral loopback
-port, compares its identity with `truss node info`, and uses the SDK to run
-two mock tasks. It exits nonzero on failure and removes the temporary install
-and node data on exit.
+port with both auto-generated and explicit synthetic tokens. It verifies the
+private token file and data directory permissions, checks that daemon, CLI and
+SDK output never contain a token on success or failure, compares the identity
+with `truss node info`, and uses the SDK to run two mock tasks. It exits nonzero
+on failure and removes the temporary install and node data on exit.
 
 The seven publishable manifests explicitly include `dist` and `src` (and the
 runtime `fixtures` directory), so `pnpm pack` keeps compiled JavaScript,

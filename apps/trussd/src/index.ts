@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { createMockWorkersPlugin, TrussRuntime } from '@truss/runtime'
+import { createMockWorkersPlugin, TrussRuntime, writeLocalTokenFile } from '@truss/runtime'
 
 const rawArgs = process.argv.slice(2)
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
@@ -32,8 +35,8 @@ Options:
   --host <host>           WebSocket bind host (default: 127.0.0.1)
   --port <port>           WebSocket port, 0 for ephemeral (default: 7420)
   --socket <path>         Optional Unix domain socket / named pipe path
-  --token <secret>        Auth token (auto-generated if omitted)
-  --data-dir <dir>        Data directory for identity & SQLite DB (ephemeral if omitted)
+  --token <secret>        Auth token (env: TRUSS_TOKEN; auto-generated if omitted)
+  --data-dir <dir>        Data directory for identity, SQLite DB & generated token (ephemeral if omitted)
   --capability <tag>      Advertise a node capability (repeatable, e.g. --capability gpu:a100)
   --mock-workers          Register built-in mock workers for testing & demos
   -h, --help              Show help
@@ -41,8 +44,15 @@ Options:
   process.exit(0)
 }
 
-const token = values.token ?? randomBytes(24).toString('base64url')
+const configuredToken = values.token ?? process.env.TRUSS_TOKEN
+if (configuredToken !== undefined && configuredToken.length === 0) {
+  console.error('Error: --token (or TRUSS_TOKEN) must not be empty.')
+  process.exit(1)
+}
+const generatedToken = configuredToken === undefined
+const token = configuredToken ?? randomBytes(24).toString('base64url')
 const port = Number(values.port)
+const dataDir = values['data-dir'] && values['data-dir'] !== ':memory:' ? values['data-dir'] : undefined
 
 const runtime = new TrussRuntime({
   name: values.name,
@@ -57,9 +67,30 @@ const server = await runtime.listen({
   ...(values.socket ? { socketPath: values.socket } : {})
 })
 
+let tokenFile: string | undefined
+let ephemeralTokenDir: string | undefined
+if (generatedToken) {
+  try {
+    if (dataDir) {
+      tokenFile = writeLocalTokenFile(dataDir, token)
+    } else {
+      ephemeralTokenDir = mkdtempSync(join(tmpdir(), 'trussd-'))
+      tokenFile = writeLocalTokenFile(ephemeralTokenDir, token)
+    }
+  } catch (error) {
+    await runtime.close().catch(() => {})
+    if (ephemeralTokenDir) rmSync(ephemeralTokenDir, { recursive: true, force: true })
+    throw error
+  }
+}
+
 const shutdown = async (signal: string): Promise<void> => {
   console.error(`Received ${signal}, shutting down trussd...`)
-  await runtime.close()
+  try {
+    await runtime.close()
+  } finally {
+    if (ephemeralTokenDir) rmSync(ephemeralTokenDir, { recursive: true, force: true })
+  }
   process.exit(0)
 }
 
@@ -76,7 +107,7 @@ console.log(
       fingerprint: info.fingerprint,
       wsUrl: `ws://${values.host}:${server.wsPort}`,
       socketPath: server.socketPath,
-      token,
+      ...(tokenFile ? { tokenFile } : {}),
       capabilities: info.capabilities,
       executors: info.executors
     },

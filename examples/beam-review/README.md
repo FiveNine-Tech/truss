@@ -6,6 +6,10 @@ archives outside the monorepo. A strict TypeScript client imports only
 `@truss/runtime` and registers only the `beam.validate` and `beam.export`
 executors, with no mock workers.
 
+The trusted host accepts an explicit token through `TRUSS_TOKEN` or `--token`
+and writes a generated token to an owner-only `tokenFile` when none is given.
+Its readiness output, logs and errors never include the token value.
+
 The example owns the CSV format (`part,description,material,quantity` with
 exactly four rows, `A-000` part codes, non-empty description and material, and
 positive integer quantities), review feedback (`part A-300 quantity=6`) and

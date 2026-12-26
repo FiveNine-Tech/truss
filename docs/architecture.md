@@ -62,6 +62,8 @@ Industry packages register domain-specific executors without touching core code:
 - **Unix Domain Socket / Named Pipe (`unix://` / `pipe://`)**: Local same-machine IPC without TCP port contention.
 - Both transports share the exact same JSON-frame multiplexing protocol supporting concurrent unary requests, long-lived server-to-client streams, and cancellation.
 
+`trussd` and the example hosts accept an explicit token through `--token` or `TRUSS_TOKEN`. Without one they generate a token and write it to an owner-only `token` file in the private data directory (or a private temporary directory for ephemeral nodes); readiness JSON reports only `tokenFile`. Normal logs, startup and connection output, and error paths never contain token values.
+
 ---
 
 ## 4. Orchestration State Machine

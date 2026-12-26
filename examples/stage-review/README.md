@@ -6,6 +6,10 @@ archives outside the monorepo. A strict TypeScript client imports only
 `@truss/runtime` and registers only the `stage.normalize` and `stage.export`
 executors, with no mock workers.
 
+The trusted host accepts an explicit token through `TRUSS_TOKEN` or `--token`
+and writes a generated token to an owner-only `tokenFile` when none is given.
+Its readiness output, logs and errors never include the token value.
+
 The example owns the CSV format (`shot,label,durationMs` with exactly three
 rows), review feedback (`row 2 durationMs=2500`) and approved export rules.
 Each dispatch writes an immutable JSON file in the workspace `.stage` directory

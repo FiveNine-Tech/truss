@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const NODE_ID_PATTERN = /^node_[0-9a-f]{8}-[0-9a-f]{3}$/
@@ -22,7 +22,8 @@ export function loadOrCreateNodeIdentity(dataDir?: string): NodeIdentity {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as NodeIdentity
       return parsed
     }
-    mkdirSync(dataDir, { recursive: true })
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    if (process.platform !== 'win32') chmodSync(dataDir, 0o700)
     const identity = generateNodeIdentity()
     writeFileSync(filePath, JSON.stringify(identity, null, 2), { mode: 0o600 })
     return identity
