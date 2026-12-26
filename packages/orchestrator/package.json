@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Durable SQLite DAG orchestrator, decision gates, mailbox, and event log for Truss.",
   "license": "MIT",
-  "files": ["dist"],
+  "files": ["dist", "src"],
   "type": "module",
   "exports": {
     ".": {

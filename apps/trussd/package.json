@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Headless Truss node daemon for local coordination and remote compute.",
   "license": "MIT",
-  "files": ["dist"],
+  "files": ["dist", "src"],
   "type": "module",
   "bin": {
     "trussd": "./dist/index.js"

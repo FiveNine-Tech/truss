@@ -15,12 +15,13 @@ third-party dependencies. Registry access for `@truss` is disabled.
 A strict NodeNext consumer compiles against the five libraries' installed
 declarations. The script starts the installed `trussd` on an ephemeral loopback
 port, compares its identity with `truss node info`, and uses the SDK to run
-one mock task. It exits nonzero on failure and removes the temporary install
+two mock tasks. It exits nonzero on failure and removes the temporary install
 and node data on exit.
 
-The seven publishable manifests explicitly include `dist` (and the runtime
-`fixtures` directory), so `pnpm pack` keeps compiled JavaScript, declarations,
-source maps, bins, licenses and the schema fixture under pnpm 10 and pnpm 12
-without shipping `src`, tsconfig or build metadata. The root ignore rules stay
-unchanged, and `pnpm test` checks these declarations so removing them fails
-even when CI runs pnpm 10.
+The seven publishable manifests explicitly include `dist` and `src` (and the
+runtime `fixtures` directory), so `pnpm pack` keeps compiled JavaScript,
+declarations, source maps, bins, licenses, the original TypeScript sources
+needed for definition navigation, and the schema fixture under pnpm 10 and
+pnpm 12 without shipping tsconfig or build metadata. The root ignore rules stay
+unchanged, and the tests check these declarations, all built and mapped files,
+and installed archive contents so removing them fails even when CI runs pnpm 10.

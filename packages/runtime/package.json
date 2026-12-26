@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Headless Truss node runtime combining workspaces, artifacts, worker registry, orchestration, and node federation.",
   "license": "MIT",
-  "files": ["dist", "fixtures"],
+  "files": ["dist", "src", "fixtures"],
   "type": "module",
   "exports": {
     ".": {

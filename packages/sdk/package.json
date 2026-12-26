@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Typed client SDK and plugin authoring kit for upper-layer vertical software built on Truss.",
   "license": "MIT",
-  "files": ["dist"],
+  "files": ["dist", "src"],
   "type": "module",
   "exports": {
     ".": {

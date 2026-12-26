@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import {
-  copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
-  writeFileSync
+  copyFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { publishablePackages, verifyInstalledPackage } from './installed-files.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const libraries = ['protocol', 'transport', 'orchestrator', 'runtime', 'sdk']
@@ -58,31 +58,7 @@ function install() {
     assert(!entry.link && archives.some(file => entry.resolved === `file:${file}`),
       `Expected local archive for ${path}`)
   }
-  verifyInstalledFiles()
-}
-
-function verifyInstalledFiles() {
-  const required = [
-    'LICENSE', 'package.json',
-    'dist/index.js', 'dist/index.js.map', 'dist/index.d.ts', 'dist/index.d.ts.map'
-  ]
-  for (const name of packages) {
-    const pkg = join(dir, 'node_modules/@truss', name)
-    for (const file of required) {
-      const path = join(pkg, file)
-      assert(existsSync(path) && statSync(path).size > 0, `Missing installed ${name}/${file}`)
-    }
-    const manifest = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
-    for (const target of Object.values(manifest.bin ?? {})) {
-      const path = join(pkg, target)
-      assert(existsSync(path) && statSync(path).size > 0, `Missing installed ${name} bin ${target}`)
-    }
-    for (const excluded of ['src', 'tsconfig.json', 'tsconfig.tsbuildinfo']) {
-      assert(!existsSync(join(pkg, excluded)), `Unexpected shipped ${name}/${excluded}`)
-    }
-  }
-  const fixture = join(dir, 'node_modules/@truss/runtime/fixtures/0.1.0.sql')
-  assert(existsSync(fixture) && statSync(fixture).size > 0, 'Missing installed runtime fixture')
+  for (const pkg of publishablePackages) verifyInstalledPackage(pkg, root, dir)
 }
 
 function compile() {
