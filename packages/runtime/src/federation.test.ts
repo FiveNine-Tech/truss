@@ -2,9 +2,96 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { TrussRpcClient, TrussRpcError } from '@truss/transport'
 import { createMockWorkersPlugin, TrussRuntime } from './index.js'
+
+function schedulerFixture(t: TestContext) {
+  const runtime = new TrussRuntime({ name: 'scheduler' })
+  t.after(() => runtime.close())
+  const workspace = runtime.store.createWorkspace({
+    name: 'scheduler',
+    domain: 'test',
+    nodeId: runtime.identity.nodeId,
+    rootPath: tmpdir(),
+    metadata: {}
+  })
+  const input = {
+    workspaceId: workspace.id,
+    metadata: {},
+    tasks: ['a', 'b'].map((id) => ({
+      id,
+      executorKind: 'test.worker',
+      dependsOn: [],
+      input: {},
+      maxRetries: 1
+    }))
+  }
+  return { runtime, store: runtime.store, input }
+}
+
+test('rejects claims for active tasks, stale attempts and cancelled runs', (t) => {
+  const { store, input } = schedulerFixture(t)
+  const run = store.createRun(input)
+  store.updateTask(run.id, 'b', { status: 'ready' })
+  assert.equal(store.claimReadyTask(run.id, 'b', 0, 'first')?.attempts, 1)
+  assert.equal(store.claimReadyTask(run.id, 'b', 1, 'active'), undefined)
+  const retry = store.updateTask(run.id, 'b', { status: 'ready', error: 'try again' })
+  assert.equal(store.claimReadyTask(run.id, 'b', 0, 'stale'), undefined)
+  assert.deepEqual(store.getTask(run.id, 'b'), retry)
+
+  store.updateRunStatus(run.id, 'cancelled')
+  assert.equal(store.claimReadyTask(run.id, 'b', 1, 'late'), undefined)
+  assert.deepEqual(store.getTask(run.id, 'b'), retry)
+})
+
+for (const order of ['synchronous', 'delayed', 'reverse', 'retry']) {
+  test(`starts each ready task once per attempt (${order})`, async (t) => {
+    const { runtime, store, input } = schedulerFixture(t)
+    const starts: string[] = []
+    const complete = new Map<string, () => void>()
+    runtime.registerExecutor({
+      kind: 'test.worker',
+      async start({ runId, taskId, dispatchId, emit }) {
+        const { attempts } = store.getTask(runId, taskId)
+        starts.push(`${taskId}#${attempts}`)
+        const finish = () => emit({ type: 'completed', summary: 'done', ts: Date.now() })
+        complete.set(taskId, finish)
+        if (taskId === 'a' && (order === 'synchronous' || order === 'retry')) {
+          finish()
+        } else if (taskId === 'b' && order === 'retry' && attempts === 1) {
+          emit({ type: 'failed', code: 'RETRY', message: 'try again', ts: Date.now() })
+        }
+        return { dispatchId, async cancel() {} }
+      }
+    })
+
+    for (let i = 0; i < 100; i++) {
+      starts.length = 0
+      complete.clear()
+      const run = runtime.orchestrator.createAndStartRun(input)
+      // Let every pending start continuation resume while B is still active.
+      await setImmediate()
+      const expected = order === 'retry' ? ['a#1', 'b#1', 'b#2'] : ['a#1', 'b#1']
+      assert.deepEqual(starts, expected)
+      assert.equal(store.getTask(run.id, 'b').status, 'running')
+      if (order === 'delayed' || order === 'reverse') {
+        assert.equal(store.getTask(run.id, 'a').status, 'running')
+        complete.get(order === 'reverse' ? 'b' : 'a')!()
+        await setImmediate()
+        complete.get(order === 'reverse' ? 'a' : 'b')!()
+      } else {
+        complete.get('b')!()
+      }
+      await setImmediate()
+      assert.deepEqual(starts, expected)
+      const final = store.getRun(run.id)
+      assert.equal(final.status, 'succeeded')
+      assert.deepEqual(final.tasks.map((task) => task.attempts), [1, order === 'retry' ? 2 : 1])
+    }
+  })
+}
 
 test('rejects invalid auth token and cyclic DAGs', async () => {
   const runtime = new TrussRuntime({
