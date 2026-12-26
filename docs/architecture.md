@@ -76,6 +76,7 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - Tasks start `pending` and transition to `ready` once every task in `dependsOn` reaches `succeeded`.
 - If `gateBefore` is true, a `ready` task opens a `Gate` (`awaiting_gate`) until an external client resolves it.
 - `target.node` pins a task to one node. Automatic placement prefers a matching local executor, then a connected peer. Both routes require every `target.requiredCapabilities` entry. The execution host checks task and executor requirements before starting work, even if the peer advertisement is stale.
+- Upgrade both nodes for host-side task capability checks. Older senders omit task requirements from `federation.dispatch`, and older receivers ignore the new `requiredCapabilities` field.
 - Workers emit structured `WorkerEvent`s (`log`, `progress`, `message`, `artifact`, `question`, `completed`, `failed`).
 - Downstream workers receive all artifacts from each dependency’s final successful dispatch after any required approval. Earlier drafts remain available through `artifact.list`.
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
