@@ -533,6 +533,27 @@ export class TrussStore {
     })
   }
 
+  resumeAfterInput(workspaceId: string, runId: string, taskId: string, dispatchId: string): void {
+    // The worker may have settled or been replaced while accepting input.
+    const event = this.transaction(() => {
+      const row = this.db.prepare(
+        `UPDATE tasks SET status = 'running', updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND current_dispatch_id = ?
+           AND status = 'paused_question' AND error IS NULL
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           AND EXISTS (SELECT 1 FROM dispatches WHERE id = tasks.current_dispatch_id AND status = 'running')
+         RETURNING *`
+      ).get(new Date().toISOString(), runId, taskId, dispatchId)
+      if (!row) return
+      const { assignedNodeId: nodeId } = this.mapTask(row)
+      return this.insertEvent(
+        { type: 'task.status', runId, taskId, dispatchId, nodeId, status: 'running' },
+        { runId, workspaceId }
+      )
+    })
+    if (event) this.publish(event)
+  }
+
   updateTask(
     runId: string,
     taskId: string,

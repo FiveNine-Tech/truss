@@ -117,6 +117,79 @@ test('a late handle cannot publish or accept input for the retry', async (t) => 
   ])
 })
 
+for (const outcome of ['cancel', 'complete', 'retry', 'retry with input error']) {
+  test(`pending input cannot resume a settled dispatch after ${outcome}`, async (t) => {
+    const { runtime, store, orchestrator, start, rows, timeline } = fixture(t)
+    let release!: () => void
+    let rejectInput!: (error: Error) => void
+    const pending = new Promise<void>((resolve, reject) => {
+      release = resolve
+      rejectInput = reject
+    })
+    const inputs: string[] = []
+    let complete!: () => void
+    let fail!: () => void
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        complete = () => emit({ type: 'completed', summary: 'done', ts: Date.now() })
+        fail = () => emit({ type: 'failed', code: 'RETRY', message: 'again', ts: Date.now() })
+        emit({ type: 'question', questionId: 'q', prompt: 'Continue?', ts: Date.now() })
+        return {
+          dispatchId,
+          async sendInput() {
+            inputs.push(dispatchId)
+            if (inputs.length === 1) await pending
+          },
+          async cancel() {}
+        }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = () => store.getTask(run.id, 'a')
+    const answer = () => orchestrator.sendTaskInput(run.id, 'a', { text: 'yes' })
+    const first = task().currentDispatchId
+    const lateComplete = complete
+    const delivery = answer()
+    assert.deepEqual(inputs, [first])
+    if (outcome === 'cancel') await orchestrator.cancelRun(run.id)
+    else if (outcome === 'complete') complete()
+    else fail()
+    await setImmediate()
+
+    const settled = store.getRun(run.id)
+    const dispatches = rows()
+    const events = timeline()
+    const retry = outcome.startsWith('retry')
+    assert.equal(task().status, retry ? 'paused_question' : outcome === 'cancel' ? 'cancelled' : 'succeeded')
+    if (outcome === 'retry with input error') {
+      rejectInput(new Error('input failed'))
+      await assert.rejects(delivery, /input failed/)
+    } else {
+      release()
+      assert.deepEqual(await delivery, { delivered: true })
+    }
+    lateComplete()
+    await setImmediate()
+    assert.deepEqual(store.getRun(run.id), settled)
+    assert.deepEqual(rows(), dispatches)
+    assert.deepEqual(timeline(), events)
+
+    if (retry) {
+      const second = task().currentDispatchId
+      assert.notEqual(second, first)
+      assert.deepEqual(await answer(), { delivered: true })
+      assert.deepEqual(inputs, [first, second])
+      assert.equal(task().status, 'running')
+      assert.deepEqual(timeline(), [...events, ['running', second]])
+      complete()
+      await setImmediate()
+      assert.equal(store.getRun(run.id).status, 'succeeded')
+    }
+  })
+}
+
 test('a start exception settles the claimed attempt even without a handle', async (t) => {
   const { runtime, store, nodeId, start, rows } = fixture(t)
   runtime.registerExecutor({

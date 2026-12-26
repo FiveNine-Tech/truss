@@ -41,7 +41,7 @@ All RPC calls are validated against `@truss/protocol` Zod schemas and return typ
 - `node.peers.connect` / `node.peers.disconnect` / `node.peers.list` — Manage remote `trussd` peer connections.
 - `workspace.create` / `workspace.get` / `workspace.list` / `workspace.delete` — Manage domain project containers.
 - `run.create` / `run.get` / `run.list` / `run.cancel` — Submit and control DAG runs.
-- `task.get` / `task.sendInput` — Inspect a task or answer an active worker question.
+- `task.get` / `task.sendInput` — Inspect a task or answer an active worker question. Delivery resumes the task only if the same dispatch is still paused and its run is active.
 - `gate.list` / `gate.resolve` — Inspect pending human decision gates and submit `approve` / `reject` / `revise`.
 - `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
 - `mailbox.send` / `mailbox.list` — Send and read structured inter-agent messages within a run.
