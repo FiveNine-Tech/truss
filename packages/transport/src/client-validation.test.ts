@@ -220,3 +220,273 @@ test('stops only the stream with malformed first or middle chunks', { timeout: 5
   assert.deepEqual(pendingCounts(client), { unary: 0, streams: 0 })
   assert.equal(client.isConnected, true)
 })
+
+test('fills artifact metadata defaults in delivered results and chunks without stripping extensions', {
+  timeout: 5000
+}, async (t) => {
+  const token = 'test'
+  let invalidEventsAborted = false
+  let invalidDispatchAborted = false
+  const info = {
+    nodeId: 'node', name: 'node', fingerprint: 'fp', startedAt: '',
+    capabilities: [], executors: ['test'], protocolVersion: 1
+  }
+  const workspace = {
+    id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+    rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+  }
+  const makeDraft = (uri: string, metadata?: unknown, extension = { artifact: 'keep' }) => ({
+    kind: 'k', mimeType: 'm', uri,
+    ...(metadata !== undefined ? { metadata } : {}),
+    extension
+  })
+  const makeArtifact = (id: string, metadata?: unknown, extension = { artifact: 'keep' }) => ({
+    ...makeDraft(`file:///${id}`, metadata, extension),
+    id, workspaceId: 'w', runId: 'r', taskId: 't', dispatchId: 'd', createdAt: ''
+  })
+  const annotation = {
+    id: 'a1', artifactId: 'default', author: 'tester',
+    anchor: { type: 'custom', payload: { tag: 'keep' }, extension: { anchor: 'keep' } },
+    comment: 'note', createdAt: '', extension: { annotation: 'keep' }
+  }
+  const dispatchParams = {
+    runId: 'r', taskId: 't', dispatchId: 'dispatch', executorKind: 'test',
+    workspace, input: {}, requiredCapabilities: [], upstreamArtifacts: []
+  }
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => info,
+      'artifact.get': ({ artifactId }) => {
+        if (artifactId === 'invalid') {
+          return { artifact: makeArtifact('invalid', ['bad']), annotations: [], extension: { top: 'keep' } } as never
+        }
+        if (artifactId === 'existing') {
+          return {
+            artifact: makeArtifact('existing', { source: 'worker', nested: { keep: true } }),
+            annotations: [],
+            extension: { top: 'keep' }
+          } as never
+        }
+        return { artifact: makeArtifact('default'), annotations: [annotation], extension: { top: { keep: 'value' } } } as never
+      },
+      'artifact.list': ({ workspaceId }) => {
+        if (workspaceId === 'invalid') {
+          return { artifacts: [makeArtifact('bad', 'bad')], extension: { top: 'keep' } } as never
+        }
+        if (workspaceId === 'mixed') {
+          return {
+            artifacts: [
+              makeArtifact('new-a'),
+              makeArtifact('new-b'),
+              makeArtifact('existing', { kept: { deep: true } })
+            ],
+            extension: { top: 'list' }
+          } as never
+        }
+        return { artifacts: [], extension: { top: 'empty' } }
+      },
+      'events.subscribe': async ({ runId }, emit, { signal }) => {
+        if (runId === 'invalid') {
+          emit({
+            seq: 1,
+            ts: 1,
+            event: { type: 'artifact.created', artifact: makeArtifact('bad', null) },
+            extension: { chunk: 'invalid' }
+          } as never)
+          await once(signal, 'abort')
+          invalidEventsAborted = true
+          return
+        }
+        emit({
+          seq: 1,
+          ts: 1,
+          event: {
+            type: 'artifact.created',
+            artifact: makeArtifact('event-default'),
+            extension: { event: 'keep' }
+          },
+          extension: { chunk: 1 }
+        } as never)
+        emit({
+          seq: 2,
+          ts: 2,
+          event: {
+            type: 'worker.event',
+            runId: 'r',
+            taskId: 't',
+            dispatchId: 'd',
+            nodeId: 'n',
+            event: {
+              type: 'artifact',
+              artifact: makeDraft('file:///worker-artifact'),
+              ts: 2,
+              extension: { worker: 'keep' }
+            },
+            extension: { event: 'nested' }
+          },
+          extension: { chunk: 2 }
+        } as never)
+        emit({
+          seq: 3,
+          ts: 3,
+          event: {
+            type: 'artifact.created',
+            artifact: makeArtifact('event-existing', { existing: 'keep' })
+          },
+          extension: { chunk: 3 }
+        } as never)
+      },
+      'federation.dispatch': async (params, emit, { signal }) => {
+        if (params.dispatchId === 'invalid') {
+          emit({ type: 'artifact', artifact: makeDraft('file:///bad', 42), ts: 1 } as never)
+          await once(signal, 'abort')
+          invalidDispatchAborted = true
+          return
+        }
+        emit({
+          type: 'artifact',
+          artifact: makeDraft('file:///dispatch-default'),
+          ts: 1,
+          extension: { chunk: 'dispatch' }
+        } as never)
+        emit({ type: 'log', level: 'info', message: 'ok', ts: 2, extension: { chunk: 'log' } } as never)
+      }
+    }
+  })
+  await server.start()
+  const client = new TrussRpcClient({ token, endpoint: `ws://127.0.0.1:${server.wsPort}` })
+  t.after(async () => {
+    await client.close()
+    await server.stop()
+  })
+  await client.connect()
+
+  type ArtifactPayload = { metadata: Record<string, unknown>; extension?: unknown }
+  type GetResult = {
+    artifact: ArtifactPayload
+    annotations: Array<{ extension?: unknown; anchor?: { extension?: unknown } }>
+    extension?: unknown
+  }
+  type ListResult = { artifacts: ArtifactPayload[]; extension?: unknown }
+  type EventChunk = {
+    extension?: unknown
+    event: {
+      extension?: unknown
+      artifact?: ArtifactPayload
+      event?: { extension?: unknown; artifact?: ArtifactPayload }
+    }
+  }
+  type DispatchChunk = { type: string; extension?: unknown; artifact?: ArtifactPayload }
+
+  const firstGet = await client.call('artifact.get', { artifactId: 'default' }) as unknown as GetResult
+  assert.deepEqual(firstGet.artifact.metadata, {})
+  assert.deepEqual(firstGet.extension, { top: { keep: 'value' } })
+  assert.deepEqual(firstGet.artifact.extension, { artifact: 'keep' })
+  assert.deepEqual(firstGet.annotations[0]?.extension, { annotation: 'keep' })
+  assert.deepEqual(firstGet.annotations[0]?.anchor?.extension, { anchor: 'keep' })
+  firstGet.artifact.metadata.mutated = true
+  const secondGet = await client.call('artifact.get', { artifactId: 'default' }) as unknown as GetResult
+  assert.deepEqual(secondGet.artifact.metadata, {})
+  assert.notEqual(firstGet.artifact.metadata, secondGet.artifact.metadata)
+  const existingGet = await client.call('artifact.get', { artifactId: 'existing' }) as unknown as GetResult
+  assert.deepEqual(existingGet.artifact.metadata, { source: 'worker', nested: { keep: true } })
+
+  const list = await client.call('artifact.list', { workspaceId: 'mixed' }) as unknown as ListResult
+  assert.equal(list.artifacts.length, 3)
+  assert.deepEqual(list.extension, { top: 'list' })
+  assert.deepEqual(list.artifacts[0]!.metadata, {})
+  assert.deepEqual(list.artifacts[1]!.metadata, {})
+  assert.notEqual(list.artifacts[0]!.metadata, list.artifacts[1]!.metadata)
+  list.artifacts[0]!.metadata.changed = true
+  assert.deepEqual(list.artifacts[1]!.metadata, {})
+  assert.deepEqual(list.artifacts[2]!.metadata, { kept: { deep: true } })
+  assert.deepEqual(list.artifacts[2]!.extension, { artifact: 'keep' })
+
+  const events: EventChunk[] = []
+  for await (const chunk of client.subscribe('events.subscribe', { runId: 'valid' })) {
+    events.push(chunk as unknown as EventChunk)
+  }
+  assert.equal(events.length, 3)
+  const created = events[0]!
+  assert.deepEqual(created.extension, { chunk: 1 })
+  assert.deepEqual(created.event.extension, { event: 'keep' })
+  assert.deepEqual(created.event.artifact?.metadata, {})
+  assert.deepEqual(created.event.artifact?.extension, { artifact: 'keep' })
+  const nested = events[1]!
+  assert.deepEqual(nested.event.extension, { event: 'nested' })
+  assert.deepEqual(nested.event.event?.extension, { worker: 'keep' })
+  assert.deepEqual(nested.event.event?.artifact?.metadata, {})
+  assert.deepEqual(nested.event.event?.artifact?.extension, { artifact: 'keep' })
+  assert.notEqual(created.event.artifact?.metadata, nested.event.event?.artifact?.metadata)
+  created.event.artifact!.metadata.touched = true
+  assert.deepEqual(nested.event.event!.artifact!.metadata, {})
+  assert.deepEqual(events[2]!.event.artifact?.metadata, { existing: 'keep' })
+
+  const dispatchChunks: DispatchChunk[] = []
+  for await (const chunk of client.subscribe('federation.dispatch', dispatchParams)) {
+    dispatchChunks.push(chunk as unknown as DispatchChunk)
+  }
+  assert.equal(dispatchChunks.length, 2)
+  assert.deepEqual(dispatchChunks[0]!.extension, { chunk: 'dispatch' })
+  assert.deepEqual(dispatchChunks[0]!.artifact?.metadata, {})
+  assert.deepEqual(dispatchChunks[0]!.artifact?.extension, { artifact: 'keep' })
+  assert.equal(dispatchChunks[1]!.type, 'log')
+  assert.deepEqual(dispatchChunks[1]!.extension, { chunk: 'log' })
+
+  const getAbort = new AbortController()
+  const healthyGet = client.call('artifact.get', { artifactId: 'default' })
+  await assert.rejects(
+    client.call('artifact.get', { artifactId: 'invalid' }, { signal: getAbort.signal }),
+    isInvalidResponse('artifact.get')
+  )
+  assert.equal(getEventListeners(getAbort.signal, 'abort').length, 0)
+  assert.deepEqual((await healthyGet as unknown as GetResult).artifact.metadata, {})
+
+  const listAbort = new AbortController()
+  const healthyList = client.call('artifact.list', { workspaceId: 'mixed' })
+  await assert.rejects(
+    client.call('artifact.list', { workspaceId: 'invalid' }, { signal: listAbort.signal }),
+    isInvalidResponse('artifact.list')
+  )
+  assert.equal(getEventListeners(listAbort.signal, 'abort').length, 0)
+  assert.equal((await healthyList as unknown as ListResult).artifacts.length, 3)
+
+  const eventsAbort = new AbortController()
+  const invalidEvents = client.subscribe('events.subscribe', { runId: 'invalid' }, {
+    signal: eventsAbort.signal
+  })[Symbol.asyncIterator]()
+  const healthyEvents: EventChunk[] = []
+  const healthyEventsDone = (async () => {
+    for await (const chunk of client.subscribe('events.subscribe', { runId: 'valid' })) {
+      healthyEvents.push(chunk as unknown as EventChunk)
+    }
+  })()
+  await assert.rejects(invalidEvents.next(), isInvalidResponse('events.subscribe'))
+  assert.equal(getEventListeners(eventsAbort.signal, 'abort').length, 0)
+  await until(() => invalidEventsAborted, 'invalid events abort')
+  await healthyEventsDone
+  assert.equal(healthyEvents.length, 3)
+
+  const dispatchAbort = new AbortController()
+  const invalidDispatch = client.subscribe(
+    'federation.dispatch',
+    { ...dispatchParams, dispatchId: 'invalid' },
+    { signal: dispatchAbort.signal }
+  )[Symbol.asyncIterator]()
+  const healthyDispatch: DispatchChunk[] = []
+  const healthyDispatchDone = (async () => {
+    for await (const chunk of client.subscribe('federation.dispatch', dispatchParams)) {
+      healthyDispatch.push(chunk as unknown as DispatchChunk)
+    }
+  })()
+  await assert.rejects(invalidDispatch.next(), isInvalidResponse('federation.dispatch'))
+  assert.equal(getEventListeners(dispatchAbort.signal, 'abort').length, 0)
+  await until(() => invalidDispatchAborted, 'invalid dispatch abort')
+  await healthyDispatchDone
+  assert.equal(healthyDispatch.length, 2)
+
+  assert.deepEqual(pendingCounts(client), { unary: 0, streams: 0 })
+  assert.equal(client.isConnected, true)
+})

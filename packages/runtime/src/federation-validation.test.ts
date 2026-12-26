@@ -142,3 +142,84 @@ test('hub maps malformed peer handshakes to legacy peer errors without registeri
   assert.deepEqual(await client.call('workspace.list', {}), { workspaces: [] })
   assert.equal(client.isConnected, true)
 })
+
+test('peer dispatch fills artifact metadata defaults and preserves extensions', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async (_params, emit) => {
+        emit({
+          type: 'artifact',
+          artifact: {
+            kind: 'k', mimeType: 'm', uri: 'file:///default',
+            extension: { artifact: 'keep' }
+          },
+          ts: 1,
+          extension: { chunk: 'keep' }
+        } as never)
+        emit({
+          type: 'artifact',
+          artifact: {
+            kind: 'k', mimeType: 'm', uri: 'file:///existing',
+            metadata: { source: 'worker' },
+            extension: { artifact: 'existing' }
+          },
+          ts: 2
+        } as never)
+      },
+      'federation.cancel': () => ({ cancelled: true })
+    }
+  })
+  await server.start()
+  const federation = new FederationManager()
+  t.after(async () => {
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const events: WorkerEvent[] = []
+  const { handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run',
+    taskId: 'task',
+    dispatchId: 'dispatch',
+    executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {},
+    upstreamArtifacts: []
+  }, (event) => events.push(event))
+
+  const deadline = performance.now() + 1000
+  while (events.length < 2) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for peer dispatch artifacts')
+    await delay(5)
+  }
+  type ArtifactEvent = {
+    type: string
+    extension?: unknown
+    artifact?: { metadata: Record<string, unknown>; extension?: unknown }
+  }
+  const [missing, existing] = events as unknown as [ArtifactEvent, ArtifactEvent]
+  assert.equal(missing.type, 'artifact')
+  assert.deepEqual(missing.extension, { chunk: 'keep' })
+  assert.deepEqual(missing.artifact?.metadata, {})
+  assert.deepEqual(missing.artifact?.extension, { artifact: 'keep' })
+  assert.equal(existing.type, 'artifact')
+  assert.deepEqual(existing.artifact?.metadata, { source: 'worker' })
+  assert.deepEqual(existing.artifact?.extension, { artifact: 'existing' })
+  assert.notEqual(missing.artifact?.metadata, existing.artifact?.metadata)
+  missing.artifact!.metadata.changed = true
+  assert.deepEqual(existing.artifact?.metadata, { source: 'worker' })
+  await handle.cancel()
+})
