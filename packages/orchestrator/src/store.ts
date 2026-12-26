@@ -29,6 +29,15 @@ export interface InternalTaskMeta {
   gateAfter?: boolean | { prompt?: string }
 }
 
+export type DispatchSettlement = {
+  runId: string
+  taskId: string
+  dispatchId: string
+} & (
+  | { status: 'failed' | 'ready' | 'cancelled'; error: string }
+  | { status: 'succeeded' | 'review_gate'; nodeId: string; summary: string; output?: unknown; prompt?: string }
+)
+
 export class TrussStore {
   private readonly db: DatabaseSync
   private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
@@ -62,8 +71,12 @@ export class TrussStore {
     return envelope
   }
 
+  get isPublishing(): boolean {
+    return this.pendingEvents !== undefined
+  }
+
   private publish(...events: RuntimeEventEnvelope[]): void {
-    // A listener can append another event while a committed batch is being delivered.
+    // A listener can commit another batch before the current batch finishes.
     if (this.pendingEvents) {
       this.pendingEvents.push(...events)
       return
@@ -108,7 +121,7 @@ export class TrussStore {
       `INSERT INTO events (ts, run_id, workspace_id, payload_json) VALUES (?, ?, ?, ?)`
     )
     const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
-    if (!res.changes) throw new Error('Event was not inserted')
+    if (!res.changes) throw new Error(`Cannot record ${event.type}`)
     return {
       seq: Number(res.lastInsertRowid),
       ts,
@@ -321,6 +334,21 @@ export class TrussStore {
       .run(status, now, runId)
   }
 
+  finishRun(run: RunRecord, status: Exclude<RunStatus, 'running'>): void {
+    const { id: runId, workspaceId } = run
+    const event = this.transaction(() => {
+      const result = this.db
+        .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'`)
+        .run(status, new Date().toISOString(), runId)
+      if (!result.changes) {
+        if (this.getRun(runId).status === 'running') throw new Error('Run update was ignored')
+        return
+      }
+      return this.insertEvent({ type: 'run.status', runId, status }, { runId, workspaceId })
+    })
+    if (event) this.publish(event)
+  }
+
   getTask(runId: string, taskId: string): TaskRecord {
     const row = this.db
       .prepare(`SELECT * FROM tasks WHERE run_id = ? AND task_id = ?`)
@@ -356,24 +384,89 @@ export class TrussStore {
     }
   }
 
+  private isClaimable(runId: string, taskId: string, attempts: number): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM tasks JOIN runs ON runs.id = tasks.run_id
+       WHERE run_id = ? AND task_id = ? AND attempts = ? AND tasks.status = 'ready'
+         AND runs.status = 'running'`
+    ).get(runId, taskId, attempts)
+  }
+
   claimReadyTask(
     runId: string,
     taskId: string,
     expectedAttempts: number,
     dispatchId: string
   ): TaskRecord | undefined {
-    const claim = this.db.prepare(
-      `UPDATE tasks
-       SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
-           error = NULL, updated_at = ?
-       WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
-         AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-       RETURNING *`
-    )
-    const row = this.withClaimTimeout(() =>
-      claim.get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
-    )
-    return row && this.mapTask(row)
+    return this.transaction(() => {
+      const row = this.withClaimTimeout(() => this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
+               assigned_node_id = NULL, error = NULL, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           RETURNING *`
+        )
+        .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts))
+      if (!row) {
+        if (this.isClaimable(runId, taskId, expectedAttempts)) throw new Error('Task claim was ignored')
+        return
+      }
+      const task = this.mapTask(row)
+      // Placement follows plugin hooks. The existing NOT NULL column uses '' until then.
+      this.recordDispatch({ runId, taskId, dispatchId, attempt: task.attempts, nodeId: '' })
+      return task
+    })
+  }
+
+  failReadyTask(workspaceId: string, task: TaskRecord, error: string): boolean {
+    const { runId, taskId, attempts } = task
+    const event = this.transaction(() => {
+      const result = this.db.prepare(
+        `UPDATE tasks SET status = 'failed', error = ?, updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')`
+      ).run(error, new Date().toISOString(), runId, taskId, attempts)
+      if (!result.changes) {
+        if (this.isClaimable(runId, taskId, attempts)) throw new Error('Claim diagnostic was ignored')
+        return
+      }
+      return this.insertEvent(
+        { type: 'task.status', runId, taskId, status: 'failed', error },
+        { runId, workspaceId }
+      )
+    })
+    if (!event) return false
+    this.publish(event)
+    return true
+  }
+
+  private transaction<T>(write: () => T): T {
+    this.db.exec('BEGIN')
+    try {
+      const result = write()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  assignDispatchNode(runId: string, taskId: string, dispatchId: string, nodeId: string): void {
+    this.transaction(() => {
+      const task = this.db
+        .prepare(
+          `UPDATE tasks SET assigned_node_id = ?, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND current_dispatch_id = ? AND status = 'running'`
+        )
+        .run(nodeId, new Date().toISOString(), runId, taskId, dispatchId)
+      const dispatch = this.db
+        .prepare(`UPDATE dispatches SET node_id = ? WHERE id = ? AND status = 'running'`)
+        .run(nodeId, dispatchId)
+      if (!task.changes || !dispatch.changes) throw new Error(`Cannot assign dispatch ${dispatchId}`)
+    })
   }
 
   updateTask(
@@ -434,19 +527,64 @@ export class TrussStore {
     attempt: number
   }): void {
     const now = new Date().toISOString()
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO dispatches (id, run_id, task_id, node_id, attempt, status, started_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(input.dispatchId, input.runId, input.taskId, input.nodeId, input.attempt, 'running', now)
+    if (!result.changes) throw new Error(`Cannot record dispatch ${input.dispatchId}`)
   }
 
   finishDispatch(dispatchId: string, status: 'succeeded' | 'failed' | 'cancelled'): void {
     const now = new Date().toISOString()
-    this.db
-      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ?`)
+    const result = this.db
+      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ? AND status = 'running'`)
       .run(status, now, dispatchId)
+    if (!result.changes) throw new Error(`Cannot finish dispatch ${dispatchId}`)
+  }
+
+  settleDispatch(workspaceId: string, result: DispatchSettlement): boolean {
+    const { runId, taskId, dispatchId, status } = result
+    const scope = { runId, workspaceId }
+    const events = this.transaction(() => {
+      const task = this.getTask(runId, taskId)
+      if (task.currentDispatchId !== dispatchId) return
+      if (task.status !== 'running' && task.status !== 'paused_question') return
+
+      const outcome = status === 'ready' ? 'failed' : status === 'review_gate' ? 'succeeded' : status
+      this.finishDispatch(dispatchId, outcome)
+      const patch = 'error' in result
+        ? { status, error: result.error }
+        : { status, summary: result.summary, output: result.output }
+      const updated = this.updateTask(runId, taskId, patch)
+      if (updated.status !== status) throw new Error(`Cannot update task ${taskId}`)
+
+      const details = 'error' in result
+        ? { error: result.error }
+        : { summary: result.summary, nodeId: result.nodeId }
+      const events = [this.insertEvent(
+        { type: 'task.status', runId, taskId, dispatchId, status, ...details }, scope
+      )]
+      if (result.status === 'review_gate') {
+        const prompt = result.prompt || `Review output of task "${task.title ?? taskId}": ${result.summary}`
+        const gate = this.createGate({ runId, taskId, phase: 'after', prompt })
+        events.push(this.insertEvent({ type: 'gate.opened', gate }, scope))
+      }
+      return events
+    })
+    if (!events) return false
+    this.publish(...events)
+    return true
+  }
+
+  recordSettlementError(dispatchId: string, message: string): void {
+    const active = "current_dispatch_id = ? AND status IN ('running', 'paused_question')"
+    const result = this.db.prepare(`UPDATE tasks SET error = ?, updated_at = ? WHERE ${active}`)
+      .run(message, new Date().toISOString(), dispatchId)
+    if (!result.changes && this.db.prepare(`SELECT 1 FROM tasks WHERE ${active}`).get(dispatchId)) {
+      throw new Error('Settlement diagnostic was ignored')
+    }
   }
 
   // --- Decision Gates ---
@@ -499,7 +637,7 @@ export class TrussStore {
       createdAt: now,
       resolvedAt: null
     }
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO gates (id, run_id, task_id, phase, prompt, status, feedback, resolved_by, created_at, resolved_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -516,6 +654,7 @@ export class TrussStore {
         gate.createdAt,
         null
       )
+    if (!result.changes) throw new Error(`Cannot create gate for ${gate.taskId}`)
     return gate
   }
 
