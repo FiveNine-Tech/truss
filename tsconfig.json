@@ -8,6 +8,7 @@
     { "path": "packages/sdk" },
     { "path": "apps/trussd" },
     { "path": "apps/truss-cli" },
-    { "path": "examples/mock-federation" }
+    { "path": "examples/mock-federation" },
+    { "path": "examples/stage-review" }
   ]
 }

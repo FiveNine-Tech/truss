@@ -1,0 +1,4 @@
+shot,label,durationMs
+1,Hook,1000
+2,Reaction,2000
+3,Closing,3000

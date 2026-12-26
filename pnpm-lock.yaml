@@ -39,6 +39,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/sdk
 
+  examples/stage-review:
+    dependencies:
+      '@truss/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@truss/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@truss/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+
   packages/orchestrator:
     dependencies:
       '@truss/protocol':
