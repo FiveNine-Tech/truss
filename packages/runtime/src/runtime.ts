@@ -372,7 +372,10 @@ export class TrussRuntime {
     }
 
     const explicitTarget = params.target?.node
-    if (explicitTarget && explicitTarget !== 'local' && explicitTarget !== this.identity.nodeId) {
+    const localTarget = typeof explicitTarget === 'string'
+      ? explicitTarget === 'local' || explicitTarget === this.identity.nodeId
+      : explicitTarget?.id === this.identity.nodeId
+    if (explicitTarget && !localTarget) {
       const peer = this.federation.resolvePeer(params.executorKind, params.target, this.name)
       if (peer) {
         onAssigned?.(peer.record.nodeId)

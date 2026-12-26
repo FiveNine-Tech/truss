@@ -137,7 +137,12 @@ export const WorkerEventSchema = z.discriminatedUnion('type', [
 export type WorkerEvent = z.infer<typeof WorkerEventSchema>
 
 export const TaskTargetSchema = z.object({
-  node: z.string().min(1).optional(),
+  node: z
+    .union([
+      z.string().min(1),
+      z.object({ id: z.string().min(1) })
+    ])
+    .optional(),
   requiredCapabilities: z.array(z.string()).optional()
 })
 export type TaskTarget = z.infer<typeof TaskTargetSchema>
