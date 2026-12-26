@@ -41,9 +41,9 @@ Use Node.js 24+ and pnpm 10+ at the repository root. Set up with
 `pnpm install --frozen-lockfile`. After source changes, run `pnpm build`
 before `pnpm typecheck` and the relevant checks below. These use files in `dist/`.
 
-- Run `node --test packages/runtime/dist/federation.test.js` for authentication,
-  DAG validation, retries and review revisions. Run compiled tests directly
-  because package scripts use `|| true` and `pnpm test` can mask failures.
+- Run `pnpm test` for all package and app tests. The required runtime suite
+  covers authentication, DAG validation, retries and review revisions.
+  Use `pnpm --filter @truss/runtime test` to run just the runtime tests.
 - Run `pnpm demo:federation` for the two-node SDK flow. Expect a simulated
   retry and `Run status: succeeded`.
 - Exercise changed branches that these checks miss, such as gate rejection.

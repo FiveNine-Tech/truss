@@ -523,6 +523,35 @@ export class TrussStore {
 
   // --- Decision Gates ---
 
+  openBeforeGate(
+    runId: string,
+    taskId: string,
+    expectedAttempts: number,
+    prompt: string
+  ): GateRecord | undefined {
+    // A reentrant scheduler may already have gated or started this task.
+    this.db.exec('BEGIN')
+    try {
+      const { changes } = this.db
+        .prepare(
+          `UPDATE tasks SET status = 'awaiting_gate', updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+             AND NOT EXISTS (
+               SELECT 1 FROM gates WHERE run_id = tasks.run_id AND task_id = tasks.task_id
+                 AND phase = 'before' AND status IN ('open', 'approved')
+             )`
+        )
+        .run(new Date().toISOString(), runId, taskId, expectedAttempts)
+      const gate = changes ? this.createGate({ runId, taskId, phase: 'before', prompt }) : undefined
+      this.db.exec('COMMIT')
+      return gate
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   createGate(input: {
     runId: string
     taskId: string
