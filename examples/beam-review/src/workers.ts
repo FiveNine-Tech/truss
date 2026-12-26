@@ -1,4 +1,15 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
@@ -71,6 +82,38 @@ function resolveFileUriInsideWorkspace(rootPath: string, uri: string): string {
     throw new BeamError('INVALID_ARTIFACT_URI', `Artifact URI escapes the workspace: ${uri}`)
   }
   return full
+}
+
+function readApprovedArtifactFile(rootPath: string, uri: string): Buffer {
+  const lexicalPath = resolveFileUriInsideWorkspace(rootPath, uri)
+  let descriptor: number | undefined
+  try {
+    const resolvedRoot = realpathSync(resolve(rootPath))
+    const resolvedPath = realpathSync(lexicalPath)
+    const rel = relative(resolvedRoot, resolvedPath)
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new BeamError('INVALID_ARTIFACT_URI', `Artifact URI escapes the workspace: ${uri}`)
+    }
+    const checked = statSync(resolvedPath)
+    if (!checked.isFile()) {
+      throw new BeamError('EXPORT_INTEGRITY', 'Approved artifact is not a regular file')
+    }
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+    descriptor = openSync(resolvedPath, flags)
+    const opened = fstatSync(descriptor)
+    if (!opened.isFile() || opened.dev !== checked.dev || opened.ino !== checked.ino) {
+      throw new BeamError('EXPORT_INTEGRITY', 'Approved artifact changed while it was checked')
+    }
+    return readFileSync(descriptor)
+  } catch (error) {
+    if (error instanceof BeamError) throw error
+    throw new BeamError(
+      'EXPORT_INTEGRITY',
+      `Cannot read approved artifact: ${error instanceof Error ? error.message : String(error)}`
+    )
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor)
+  }
 }
 
 function writeImmutable(rootPath: string, relativePath: string, bytes: Buffer): string {
@@ -181,16 +224,7 @@ function exportPartsList(ctx: WorkerLaunchContext): WorkResult {
   if (!upstream.sha256 || upstream.sizeBytes === undefined) {
     throw new BeamError('EXPORT_INTEGRITY', 'Approved upstream artifact lacks size or SHA-256')
   }
-  const sourcePath = resolveFileUriInsideWorkspace(ctx.workspace.rootPath, upstream.uri)
-  let bytes: Buffer
-  try {
-    bytes = readFileSync(sourcePath)
-  } catch (error) {
-    throw new BeamError(
-      'EXPORT_INTEGRITY',
-      `Cannot read approved artifact: ${error instanceof Error ? error.message : String(error)}`
-    )
-  }
+  const bytes = readApprovedArtifactFile(ctx.workspace.rootPath, upstream.uri)
   if (bytes.byteLength !== upstream.sizeBytes) {
     throw new BeamError(
       'EXPORT_INTEGRITY',

@@ -56,6 +56,8 @@ Industry packages register domain-specific executors without touching core code:
 - `WorkerExecutor`: implements `kind`, optional `requiredCapabilities`, and `start(ctx) -> WorkerHandle`.
 - `TrussPlugin`: bundles executors and optional lifecycle hooks (`beforeDispatch`, `afterArtifact`) loaded into `trussd`.
 
+Stage and Beam own their local file artifact convention; core stores only descriptors and adds no byte transport. Around approved export they keep lexical containment, resolve the trusted workspace root and candidate with `realpath`, reject escapes and non-regular files before opening, read the verified regular file through the same checked descriptor, and preserve size, SHA-256, domain format and approval selection. This assumes each reader has the same local or shared root with suitable OS permissions; concurrent writer changes and host-level races remain outside what a point-in-time check can guarantee. Truss metadata and `0444` modes are not access controls, and neither local loopback nor two local processes establish real cross-host byte support.
+
 ### 3.3 Transport Layer
 
 - **WebSocket (`ws://` / `wss://`)**: Primary transport for remote nodes and cross-machine federation, authenticated via Bearer token. The optional peer `expectedFingerprint` is checked only after the peer answers `node.info` over the authenticated connection; it cannot protect the initial bearer-token send. Plaintext `ws://` is allowed only for loopback targets: literal IPv4 `127.0.0.0/8`, IPv6 `::1` (including IPv4-mapped loopback), or hostnames whose resolved addresses are all loopback. Targets are checked before dialing and rechecked at address lookup; redirects are not followed, and similar-looking hostnames do not bypass the check.
