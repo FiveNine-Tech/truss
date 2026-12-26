@@ -105,3 +105,6 @@ Deleting a workspace cascades to its runs and submission mappings. Replaying a d
 After locking the data directory and migrating SQLite, the runtime fails interrupted workers, unanswered worker questions and stranded runnable tasks in one transaction. It cancels blocked descendants and closes terminal runs. Current decision gates remain actionable, including their pending downstream work. Artifacts and prior dispatch outcomes remain available.
 
 Startup never retries work. A remote worker may still be running or may have finished without reporting back. Check external effects before resubmitting.
+
+See [compatibility.md](compatibility.md) for the tested version matrix and
+[upgrade.md](upgrade.md) for backup, restore and upgrade drills.

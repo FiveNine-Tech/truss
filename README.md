@@ -91,83 +91,96 @@ truss/
 
 ## Quick Start
 
-### Prerequisites
+Verified on Linux x64 (Ubuntu 26.04.1, Node.js 24.24.0, pnpm 10.34.10) against
+commit `b0b3e34`; CI uses Ubuntu 24.04 with the same Node.js and pnpm versions.
+macOS and Windows were not tested. Requirements: Node.js 24+, pnpm 10+, npm
+registry access for third-party dependencies, and a Unix-like shell for the
+example scripts. `@truss` packages are installed from local archives; this
+repository does not publish them to a registry.
 
-- **Node.js 24+** (uses built-in `node:sqlite`, zero native C++ compilation required)
-- **pnpm 10+**
-
-### Install, Build, and Test
+### Build and test a fresh checkout
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
+pnpm typecheck
 pnpm test
 ```
 
-`pnpm test` runs the test runner checks and compiled `dist/**/*.test.js` files
-in packages and apps. At least one test in the runtime federation suite must
-run. Skips and TODOs do not count. Add `*.test.ts` files under `src/` and
-rebuild before testing. Run `pnpm clean && pnpm build` after removing tests,
-restoring files with old timestamps or finding stale output. Run the demo separately.
+`pnpm test` requires at least one passing test in the runtime federation suite;
+skips and TODOs do not count. Add `*.test.ts` files under `src/` and rebuild
+before testing. Run `pnpm clean && pnpm build` after removing tests, restoring
+files with old timestamps, or finding stale output.
 
-### Run the Cross-Node Federation Demo
-
-Starts two independent headless `trussd` nodes (`local-coordinator` and `remote-gpu-node`), pairs them over WebSocket, submits a 4-task DAG that dispatches parallel workers to the remote node, pauses at a human Decision Gate, approves it, and converges:
+### Run the mock federation demo
 
 ```bash
 pnpm demo:federation
 ```
 
-### Run the Stage Shot-List Review Example
+Starts two `TrussRuntime` nodes in one process on loopback, pairs them over
+WebSocket, and runs a four-task DAG with scripted mock workers, a retry, a
+worker question, an approval gate, and artifacts. It is a deterministic
+demonstration, not a real remote worker, GPU, or multi-host test. Expect
+`Run status: succeeded`, 4 artifacts, and 1 mailbox message.
 
-Packs the five local library archives, installs them outside the monorepo, and runs a strict TypeScript Stage client with a separate trusted host and real file outputs:
+### Verify installed packages and local examples
 
 ```bash
+./scripts/test-installed.mjs
 ./scripts/test-stage-example.mjs
-```
-
-The script checks CSV normalization, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 6500 ms JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/stage-review/README.md`](./examples/stage-review/README.md) for details.
-
-### Run the Beam Parts-List Review Example
-
-Packs the same five local library archives, installs them outside the monorepo, and runs a strict TypeScript Beam client with a separate trusted host and real file outputs:
-
-```bash
 ./scripts/test-beam-example.mjs
 ```
 
-The script checks four-part CSV validation, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 20-unit JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/beam-review/README.md`](./examples/beam-review/README.md) for details.
+Each script cleans and builds the workspace, packs local archives, installs
+them outside the repository without workspace links, compiles strict TypeScript
+consumers, and removes its temporary installation. `@truss` registry access is
+blocked; npm still needs registry access for third-party dependencies. See
+[installed packages](docs/installed-packages.md),
+[Stage review](examples/stage-review/README.md), and
+[Beam review](examples/beam-review/README.md). Stage and Beam are local
+single-host file workflows with deterministic workers, not remote or paid
+workloads.
 
-### Run a Standalone `trussd` Node & Query via CLI
+### Run a standalone node and query it with the CLI
 
-Pass the auth token explicitly with `--token` / `TRUSS_TOKEN`, or omit it to let
-`trussd` generate one. A generated token is written to an owner-only `token`
-file in the data directory (or a private temporary directory for an ephemeral
-node), and the readiness JSON reports its path as `tokenFile`. Each handoff
-file is written to an exclusive temporary file and published by atomic rename;
-the token and metadata pair is not a single atomic transaction. Managed files
-rotate on restart, while collisions or links at the token path are rejected
-without modifying them. Rollback fallback stages the previous file privately
-and publishes it with an exclusive link when rename fails. If restoration is
-incomplete, startup fails with a credential-free diagnostic and retains paired
-recovery backups instead of publishing a lone token. Hard kills or power loss
-can leave temporary or recovery files behind. Readiness, logs, connection output and errors never
-include the token value. New data directories are created `0700` and handoff
-files `0600`; existing directories keep their permissions. Local file modes
-apply on POSIX; Windows relies on local ACLs and was not tested, and explicit
-command-line tokens can remain visible to local process listings.
+After the build above, start a disposable loopback node in Terminal 1:
 
 ```bash
-# Terminal 1: start a headless node with built-in mock workers enabled
-# Omit --token to receive a generated token through the readiness tokenFile path.
-pnpm --filter @truss/trussd start -- --name local-node --port 7420 --data-dir .truss/node --mock-workers
-
-# Terminal 2: read the generated token file from the data directory
-TRUSS_TOKEN="$(cat .truss/node/token)" pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
-
-# Explicit tokens remain available through --token or TRUSS_TOKEN
-TRUSS_TOKEN=dev-secret pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
+# Omitting --token writes a generated token to .truss/node/token (mode 0600);
+# readiness reports tokenFile, never the token value.
+node apps/trussd/dist/index.js --name local-node --port 7420 --data-dir .truss/node --mock-workers
 ```
+
+Query node identity from Terminal 2 with the generated token:
+
+```bash
+TRUSS_TOKEN="$(cat .truss/node/token)" node apps/truss-cli/dist/index.js node info --url ws://127.0.0.1:7420
+```
+
+Stop Terminal 1 with Ctrl-C (or SIGTERM) and wait for exit 0, then remove the
+disposable data directory:
+
+```bash
+rm -rf .truss
+```
+
+If port 7420 is busy, choose another port and match `--url`. Pass your own token
+with `--token` or `TRUSS_TOKEN` to avoid a handoff file; explicit tokens are not
+persisted, and `TRUSS_TOKEN` avoids exposing the value in process listings.
+Generated tokens rotate on restart and old tokens are rejected; token-path
+collisions or links are refused. Keep the data directory for restarts and use a
+fresh directory for disposable tests. See
+[compatibility and support matrix](docs/compatibility.md) and
+[upgrade, backup, and recovery](docs/upgrade.md).
+
+Programmatic access uses `@truss/sdk` (and optional `@truss/protocol`); a trusted
+host imports `@truss/runtime` and registers explicit plugins such as
+`WorkerExecutor`. The stock daemon only wires the optional mock plugin enabled by
+`--mock-workers`. For an installed-client example see
+[`scripts/installed-consumer.mts`](scripts/installed-consumer.mts), and for local
+file-output integrations see the Stage and Beam examples. Remote hosts, real
+GPU/model workloads, and paid services are not verified or promised here.
 
 ---
 
