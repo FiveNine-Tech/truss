@@ -8,6 +8,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcClient, TrussRpcError } from '@truss/transport'
 import type { DispatchStartParams } from '@truss/orchestrator'
+import { formatErrorMessage } from './error-format.js'
 import { isNodeId } from './identity.js'
 
 interface ConnectedPeer {
@@ -15,9 +16,16 @@ interface ConnectedPeer {
   client: TrussRpcClient
 }
 
+export interface DispatchCallbackErrorContext {
+  dispatchId: string
+  event: WorkerEvent
+  nodeId: string
+}
+
 export interface FederationCallbacks {
   onPeerConnected?(peer: PeerNode): void
   onPeerDisconnected?(nodeId: string): void
+  onDispatchCallbackError?(error: unknown, context: DispatchCallbackErrorContext): void
 }
 
 export class FederationManager {
@@ -178,25 +186,52 @@ export class FederationManager {
       { signal: controller.signal }
     )
 
-    void (async () => {
+    const nodeId = peer.record.nodeId
+    let receivedTerminal = false
+    let unknownReported = false
+    const deliver = (event: WorkerEvent): void => {
+      const context = { dispatchId: params.dispatchId, event, nodeId }
       try {
-        for await (const workerEvent of stream) {
-          onEvent(workerEvent, peer.record.nodeId)
+        const result: unknown = onEvent(event, nodeId)
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).catch((error: unknown) => this.reportCallbackError(error, context))
         }
       } catch (error) {
-        if (!controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : String(error)
-          onEvent(
-            {
-              type: 'failed',
-              code: 'PEER_STREAM_ERROR',
-              message,
-              retryable: true,
-              ts: Date.now()
-            },
-            peer.record.nodeId
-          )
+        this.reportCallbackError(error, context)
+      }
+    }
+    const failUnknown = (detail: string): void => {
+      // Without a terminal event, remote work may already have executed.
+      if (controller.signal.aborted || receivedTerminal || unknownReported) return
+      unknownReported = true
+      deliver({
+        type: 'failed',
+        code: 'PEER_STREAM_ERROR',
+        message: `Remote outcome unknown; verify external effects before resubmitting: ${detail}`,
+        retryable: false,
+        ts: Date.now()
+      })
+    }
+    void (async () => {
+      const iterator = stream[Symbol.asyncIterator]()
+      while (true) {
+        let next: IteratorResult<WorkerEvent>
+        try {
+          next = await iterator.next()
+        } catch (error) {
+          failUnknown(formatErrorMessage(error))
+          return
         }
+        if (next.done) {
+          failUnknown('dispatch stream ended without a terminal event')
+          return
+        }
+        if (receivedTerminal) continue
+        const workerEvent = next.value
+        if (workerEvent.type === 'completed' || workerEvent.type === 'failed') {
+          receivedTerminal = true
+        }
+        deliver(workerEvent)
       }
     })()
 
@@ -217,6 +252,45 @@ export class FederationManager {
     }
 
     return { nodeId: peer.record.nodeId, handle }
+  }
+
+  private reportCallbackError(error: unknown, context: DispatchCallbackErrorContext): void {
+    const callbacks = this.callbacks
+    const hook = callbacks.onDispatchCallbackError
+    if (hook) {
+      try {
+        // Preserve the callbacks receiver for stateful hooks.
+        const result: unknown = Reflect.apply(hook, callbacks, [error, context])
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).catch((hookError: unknown) => {
+            this.warnCallbackFailure(error, context, hookError)
+          })
+        }
+        return
+      } catch (hookError) {
+        this.warnCallbackFailure(error, context, hookError)
+        return
+      }
+    }
+    this.warnCallbackFailure(error, context)
+  }
+
+  private warnCallbackFailure(
+    error: unknown,
+    context: DispatchCallbackErrorContext,
+    hookError?: unknown
+  ): void {
+    if (hookError !== undefined) {
+      process.emitWarning(
+        `Dispatch ${context.dispatchId} callback error handler failed: ${formatErrorMessage(hookError)}`
+      )
+    }
+    const cause = context.event.type === 'failed'
+      ? ` (${context.event.code}: ${context.event.message})`
+      : ''
+    process.emitWarning(
+      `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${formatErrorMessage(error)}`
+    )
   }
 
   async closeAll(): Promise<void> {
