@@ -169,6 +169,22 @@ TRUSS_TOKEN="$(cat .truss/node/token)" pnpm --filter @truss/cli start -- node in
 TRUSS_TOKEN=dev-secret pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
 ```
 
+### Restricted Peer Compute Tokens
+
+A receiver can accept optional independent compute tokens restricted to
+`node.info`, `federation.dispatch`, `federation.sendInput` and
+`federation.cancel`. Pass `peerTokens` to `runtime.listen`, or give `trussd` an
+owner-only file with one token per line via `--peer-tokens-file` /
+`TRUSS_PEER_TOKENS_FILE` (or comma/newline separated `TRUSS_PEER_TOKENS`).
+Existing `token` and `additionalTokens` remain full operator access, and both
+ends should be upgraded before relying on the restriction. Rotate by adding a
+new token and restarting the receiver, reconnecting coordinators, then removing
+the old token after no dispatch is paused; downgrading removes the peer scope
+restriction. Peer tokens can still invoke any registered executor, so keep
+operator tokens separate and protect compute tokens as execution secrets. See
+[docs/architecture.md](docs/architecture.md) for configuration, rollback limits
+and the trust boundary.
+
 ---
 
 ## License
