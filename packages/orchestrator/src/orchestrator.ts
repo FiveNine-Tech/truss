@@ -343,10 +343,12 @@ export class TrussOrchestrator {
   ): Promise<void> {
     // Listeners can reenter before appendEvent returns. IDs and timestamps may repeat.
     const question = event.type === 'question' ? { id: event.questionId } : undefined
-    if (question) questions.current = question
     this.store.appendEvent(
       { type: 'worker.event', runId, taskId, dispatchId, nodeId, event },
-      { runId, workspaceId }
+      { runId, workspaceId },
+      () => {
+        if (question) questions.current = question
+      }
     )
 
     // A worker.event listener may have cancelled the run.

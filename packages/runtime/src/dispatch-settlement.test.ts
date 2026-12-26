@@ -181,6 +181,54 @@ for (const mode of ['explicit', 'implicit', 'reused ID', 'reentrant', 'nested li
   })
 }
 
+for (const fault of ['ABORT', 'IGNORE', 'nested ABORT', 'nested IGNORE', 'listener']) {
+  test(`only a committed question supersedes the previous pause (${fault})`, { timeout: 5000 }, async (t) => {
+    const { runtime, store, orchestrator, start, db, timeline } = fixture(t)
+    const nested = fault.startsWith('nested')
+    const committed = fault === 'listener'
+    let askNext!: () => void
+    if (!committed) {
+      const action = fault.endsWith('IGNORE') ? 'IGNORE' : "ABORT, 'question failed'"
+      db.exec(`CREATE TRIGGER block_question BEFORE INSERT ON events
+        WHEN json_extract(NEW.payload_json, '$.event.questionId') = 'q2'
+        BEGIN SELECT RAISE(${action}); END`)
+    }
+    store.onEvent(({ event }) => {
+      if (event.type !== 'worker.event' || event.event.type !== 'question') return
+      if (nested && event.event.questionId === 'q1') askNext()
+      if (committed && event.event.questionId === 'q2') throw new Error('listener failed')
+    })
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        askNext = () => emit({ type: 'question', questionId: 'q2', prompt: 'Second?', ts: 1 })
+        emit({ type: 'question', questionId: 'q1', prompt: 'First?', ts: 1 })
+        return { dispatchId, async sendInput() {}, async cancel() {} }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = () => store.getTask(run.id, 'a')
+    const dispatch = task().currentDispatchId
+    const answer = (replyToQuestionId: string) =>
+      orchestrator.sendTaskInput(run.id, 'a', { text: 'yes', replyToQuestionId })
+    if (!nested) askNext()
+    const paused = timeline()
+    assert.equal(task().status, 'paused_question')
+    assert.deepEqual(paused.slice(3), [
+      ['question', dispatch], ['paused_question', dispatch], ...(committed ? [['question', dispatch]] : [])
+    ])
+    await answer('q1')
+    if (committed) {
+      assert.equal(task().status, 'paused_question')
+      assert.deepEqual(timeline(), paused)
+      await answer('q2')
+    }
+    assert.equal(task().status, 'running')
+    assert.deepEqual(timeline(), [...paused, ['running', dispatch]])
+  })
+}
+
 for (const outcome of ['cancel', 'complete', 'retry', 'retry with input error']) {
   test(`pending input cannot resume a settled dispatch after ${outcome}`, async (t) => {
     const { runtime, store, orchestrator, start, rows, timeline } = fixture(t)

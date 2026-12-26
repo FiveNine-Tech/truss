@@ -78,9 +78,14 @@ export class TrussStore {
     return () => this.eventListeners.delete(entry)
   }
 
-  appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
+  appendEvent(
+    event: RuntimeEventPayload,
+    scope?: EventScope,
+    onCommitted?: () => void
+  ): RuntimeEventEnvelope {
     if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
     const stored = this.insertEvent(event, scope)
+    onCommitted?.()
     this.publish(stored)
     return stored.envelope
   }
