@@ -207,7 +207,7 @@ test('writes during replay follow the snapshot exactly once', { timeout: 5000 },
       received.push(envelope)
       if (received.length === 1) finish(runId)
     },
-    { signal: controller.signal, connectionId: 'handoff' }
+    { signal: controller.signal, connectionId: 'handoff', callerScope: 'test' }
   )
   controller.abort()
   await stream
@@ -242,11 +242,11 @@ test('a failed live send detaches before nested writes drain', { timeout: 5000 }
         throw error
       }
     },
-    { signal: failed.signal, connectionId: 'failed' }
+    { signal: failed.signal, connectionId: 'failed', callerScope: 'test' }
   )
   const result = stream.catch((reason: unknown) => reason)
   const other = handler(params, (event) => received.push(event), {
-    signal: healthy.signal, connectionId: 'healthy'
+    signal: healthy.signal, connectionId: 'healthy', callerScope: 'test'
   })
   const live = write('live')
   write('later')
@@ -271,7 +271,7 @@ test('abort during a live send settles before a subsequent throw', { timeout: 50
       controller.abort()
       throw new Error('already cancelled')
     },
-    { signal: controller.signal, connectionId: 'abort' }
+    { signal: controller.signal, connectionId: 'abort', callerScope: 'test' }
   )
   const event = { type: 'peer.disconnected', nodeId: 'test' } as const
   runtime.store.appendEvent(event)

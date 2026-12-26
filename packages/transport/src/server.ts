@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { unlinkSync } from 'node:fs'
 import { createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net'
 import { WebSocketServer, type WebSocket } from 'ws'
@@ -19,6 +19,8 @@ import { TrussRpcError, toRpcErrorBody } from './error.js'
 export interface RpcHandlerContext {
   signal: AbortSignal
   connectionId: string
+  /** Stable caller scope derived from the authenticated credential, never the raw token. */
+  callerScope: string
 }
 
 export type UnaryRpcHandler<M extends UnaryRpcMethodName> = (
@@ -40,6 +42,8 @@ export type RpcHandlerMap = {
 
 export interface TrussRpcServerOptions {
   token: string
+  /** Additional accepted bearer tokens. Each token is a distinct caller scope. */
+  additionalTokens?: readonly string[]
   handlers: RpcHandlerMap
   ws?: { host?: string; port: number }
   socketPath?: string
@@ -53,8 +57,12 @@ function constantTimeTokenEquals(actual: string | undefined, expected: string): 
   return timingSafeEqual(a, b)
 }
 
+function credentialScope(token: string): string {
+  return createHash('sha256').update('truss-caller-scope-v1\0').update(token).digest('hex')
+}
+
 export class TrussRpcServer {
-  private readonly token: string
+  private readonly tokens: readonly string[]
   private readonly handlers: RpcHandlerMap
   private readonly options: TrussRpcServerOptions
   private wss: WebSocketServer | null = null
@@ -66,8 +74,17 @@ export class TrussRpcServer {
 
   constructor(options: TrussRpcServerOptions) {
     this.options = options
-    this.token = options.token
+    this.tokens = [options.token, ...(options.additionalTokens ?? [])]
     this.handlers = options.handlers
+  }
+
+  private authenticate(token: string | undefined): string | undefined {
+    if (!token) return undefined
+    let matched: string | undefined
+    for (const expected of this.tokens) {
+      if (constantTimeTokenEquals(token, expected)) matched = expected
+    }
+    return matched
   }
 
   get wsPort(): number | null {
@@ -189,6 +206,10 @@ export class TrussRpcServer {
       }
     })
 
+    socket.on('error', () => {
+      // Abrupt client disconnects can reset the socket; close handles cleanup.
+    })
+
     socket.on('close', () => {
       this.netSockets.delete(socket)
       for (const controller of controllers.values()) {
@@ -236,7 +257,8 @@ export class TrussRpcServer {
       }
     }
 
-    if (!constantTimeTokenEquals(frame.token, this.token)) {
+    const matchedToken = this.authenticate(frame.token)
+    if (!matchedToken) {
       const err = new TrussRpcError('UNAUTHORIZED', 'Invalid or missing auth token').toBody()
       if (frame.stream) {
         sendStreamError(err)
@@ -245,6 +267,7 @@ export class TrussRpcServer {
       }
       return
     }
+    const callerScope = credentialScope(matchedToken)
 
     if (!(frame.method in RPC_METHODS)) {
       const err = new TrussRpcError('METHOD_NOT_FOUND', `Unknown RPC method: ${frame.method}`).toBody()
@@ -295,14 +318,15 @@ export class TrussRpcServer {
               sendFrame({ kind: 'stream_chunk', id: frame.id, chunk })
             }
           },
-          { signal: controller.signal, connectionId }
+          { signal: controller.signal, connectionId, callerScope }
         )
         sendFrame({ kind: 'stream_end', id: frame.id })
       } else {
         const unaryHandler = handler as UnaryRpcHandler<UnaryRpcMethodName>
         const result = await unaryHandler(validatedParams.data as never, {
           signal: controller.signal,
-          connectionId
+          connectionId,
+          callerScope
         })
         sendFrame({ kind: 'response', id: frame.id, ok: true, result })
       }

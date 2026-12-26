@@ -41,7 +41,7 @@ Clients validate unary results and stream chunks against the same method schemas
 - `node.info` — Node identity (`nodeId`, Ed25519 `fingerprint`, `name`, `capabilities`, registered `executors`). SDK and peer connections check `protocolVersion` before sending other requests. Application versions may differ.
 - `node.peers.connect` / `node.peers.disconnect` / `node.peers.list` — Manage remote `trussd` peer connections.
 - `workspace.create` / `workspace.get` / `workspace.list` / `workspace.delete` — Manage domain project containers.
-- `run.create` / `run.get` / `run.list` / `run.cancel` — Submit and control DAG runs.
+- `run.create` / `run.submit` / `run.get` / `run.list` / `run.cancel` — Submit and control DAG runs. `run.submit` requires a caller-scoped `submissionKey` (see Idempotent submission).
 - `task.get` / `task.sendInput` — Inspect a task or answer an active worker question. Delivery resumes only the question that was paused when input began, while the dispatch and run remain active. Each question starts a new pause, even with a repeated ID or timestamp. An explicit `replyToQuestionId` must match to resume, but the worker still receives mismatched input. Without an ID, or with a reused ID, a newly submitted reply cannot distinguish an earlier question from the current one.
 - `gate.list` / `gate.resolve` — Inspect pending human decision gates and submit `approve` / `reject` / `revise`.
 - `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
@@ -70,7 +70,7 @@ Only one `TrussRuntime` can own a persistent data directory on a local filesyste
 
 Ephemeral runtimes and direct `TrussStore` connections bypass this lock. Network filesystems and concurrent daemons that ignore the lock are unsupported.
 
-The store tracks the schema of `truss.sqlite` with SQLite’s `user_version`. Version 1 accepts empty databases and compatible unversioned 0.1.0 stores. It creates missing tables without validating or repairing existing table layouts. Only pending migrations acquire a writer lock and recheck the version under that lock. Schema changes and version updates commit together. A newer schema stops startup before the store changes journal mode.
+The store tracks the schema of `truss.sqlite` with SQLite’s `user_version`. Version 1 created the baseline tables; version 2 adds `run_submissions`. Version 2 accepts empty databases and compatible unversioned 0.1.0 or version 1 stores. It creates missing tables without validating or repairing existing table layouts. Only pending migrations acquire a writer lock and recheck the version under that lock. Schema changes and version updates commit together. A newer schema stops startup before the store changes journal mode, so older binaries refuse a store migrated by a newer runtime.
 
 Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`, and `Event` is durably persisted in SQLite (`node:sqlite` in WAL mode):
 
@@ -87,6 +87,14 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
 - Retrying `gate.resolve` with the same gate ID, decision, feedback and actor returns the stored answer without new events or dispatches. The actor defaults to `operator`. Omitted feedback differs from an empty string. A conflicting answer or a stale open gate returns `CONFLICT`.
 - Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`.
+
+### Idempotent submission
+
+`run.submit` accepts a required `submissionKey` and atomically persists the caller-scoped key, a canonical request fingerprint, the run, its tasks and the `run.created` event. Replaying the same scope, key and creation parameters returns the original run without scheduling work or publishing another creation event. Reusing the key with different parameters returns `CONFLICT`. Failure during creation rolls back the key and run together.
+
+Caller scope is derived on the server from the authenticated bearer credential using domain-separated SHA-256. Client-supplied identity fields are not trusted, and raw credentials are never stored in SQLite. The scope stays stable across reconnects and runtime restarts with the same credential, and different credentials are isolated. A server accepts optional `additionalTokens`, each with its own caller scope; the standard daemon currently configures one token. Clients sharing one bearer token therefore share a caller scope and cannot be isolated from each other. Token rotation changes the scope. Authorization remains node-wide bearer-token access, not per-user identity.
+
+`run.create` keeps its keyless behavior. Keyed submission is a separate RPC method so older servers return `METHOD_NOT_FOUND` instead of ignoring the key and creating an ordinary run. `run.submit` never retries uncertain external execution; restart recovery still fails interrupted attempts.
 
 ### Restart recovery
 

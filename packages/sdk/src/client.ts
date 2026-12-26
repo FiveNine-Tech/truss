@@ -42,6 +42,7 @@ export class TrussClient {
 
   readonly runs = {
     create: (params: RpcParamsInput<'run.create'>) => this.rpc.call('run.create', params),
+    submit: (params: RpcParamsInput<'run.submit'>) => this.rpc.call('run.submit', params),
     get: (runId: string) => this.rpc.call('run.get', { runId }),
     list: (workspaceId?: string) =>
       this.rpc.call('run.list', workspaceId ? { workspaceId } : {}),
