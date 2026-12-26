@@ -250,14 +250,8 @@ export class TrussOrchestrator {
           typeof gateMeta.gateBefore === 'object' && gateMeta.gateBefore.prompt
             ? gateMeta.gateBefore.prompt
             : `Approve execution of task "${task.title ?? task.taskId}"`
-        const gate = this.store.createGate({
-          runId,
-          taskId: task.taskId,
-          phase: 'before',
-          prompt
-        })
-        const updated = this.store.updateTask(runId, task.taskId, { status: 'awaiting_gate' })
-        byId.set(task.taskId, updated)
+        const gate = this.store.openBeforeGate(runId, task.taskId, task.attempts, prompt)
+        if (!gate) continue
         this.store.appendEvent(
           { type: 'task.status', runId, taskId: task.taskId, status: 'awaiting_gate' },
           { runId, workspaceId: run.workspaceId }
