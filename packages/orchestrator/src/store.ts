@@ -298,11 +298,12 @@ export class TrussStore {
         input.validate?.()
         this.getWorkspace(input.workspaceId)
         const { runId, now } = this.insertRun(input)
-        this.db.prepare(
+        const mapping = this.db.prepare(
           `INSERT INTO run_submissions (
             caller_scope, submission_key, request_fingerprint, run_id, created_at
           ) VALUES (?, ?, ?, ?, ?)`
         ).run(input.callerScope, input.submissionKey, requestFingerprint, runId, now)
+        if (!mapping.changes) throw new Error(`Cannot record submission ${input.submissionKey}`)
         createdEvent = this.insertEvent(
           { type: 'run.created', runId, workspaceId: input.workspaceId },
           { runId, workspaceId: input.workspaceId }
@@ -323,7 +324,7 @@ export class TrussStore {
   }): { runId: string; now: string } {
     const runId = `run_${randomUUID().slice(0, 12)}`
     const now = new Date().toISOString()
-    this.db
+    const run = this.db
       .prepare(
         `INSERT INTO runs (id, workspace_id, title, status, metadata_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -337,6 +338,7 @@ export class TrussStore {
         now,
         now
       )
+    if (!run.changes) throw new Error(`Cannot create run ${runId}`)
 
     const insertTask = this.db.prepare(
       `INSERT INTO tasks (
@@ -350,7 +352,7 @@ export class TrussStore {
         gateBefore: task.gateBefore,
         gateAfter: task.gateAfter
       }
-      insertTask.run(
+      const inserted = insertTask.run(
         runId,
         task.id,
         task.title ?? null,
@@ -370,6 +372,7 @@ export class TrussStore {
         now,
         now
       )
+      if (!inserted.changes) throw new Error(`Cannot create task ${runId}/${task.id}`)
     }
     return { runId, now }
   }

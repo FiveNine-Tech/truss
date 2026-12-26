@@ -12,7 +12,7 @@ function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((entry) => canonicalize(entry))
   if (value && typeof value === 'object') {
     const object = value as Record<string, unknown>
-    const sorted: Record<string, unknown> = {}
+    const sorted = Object.create(null) as Record<string, unknown>
     for (const key of Object.keys(object).sort()) {
       if (object[key] !== undefined) sorted[key] = canonicalize(object[key])
     }

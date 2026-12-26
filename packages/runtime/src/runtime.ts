@@ -138,7 +138,12 @@ export class TrussRuntime {
       'workspace.delete': (params) => ({ deleted: this.store.deleteWorkspace(params.workspaceId) }),
 
       'run.create': (params) => this.orchestrator.createAndStartRun(params),
-      'run.submit': (params, ctx) => this.orchestrator.submitRun(params, ctx.callerScope),
+      'run.submit': (params, ctx) => {
+        if (!ctx.callerScope) {
+          throw new TrussRpcError('UNAUTHORIZED', 'Authenticated caller scope is required')
+        }
+        return this.orchestrator.submitRun(params, ctx.callerScope)
+      },
       'run.get': (params) => this.store.getRun(params.runId),
       'run.list': (params) => ({ runs: this.store.listRuns(params.workspaceId) }),
       'run.cancel': (params) => this.orchestrator.cancelRun(params.runId, params.reason),

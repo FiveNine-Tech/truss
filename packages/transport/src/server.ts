@@ -20,7 +20,7 @@ export interface RpcHandlerContext {
   signal: AbortSignal
   connectionId: string
   /** Stable caller scope derived from the authenticated credential, never the raw token. */
-  callerScope: string
+  callerScope?: string
 }
 
 export type UnaryRpcHandler<M extends UnaryRpcMethodName> = (

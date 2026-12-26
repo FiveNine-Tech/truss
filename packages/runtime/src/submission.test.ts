@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
+import { TrussRpcClient, TrussRpcError, TrussRpcServer, type RpcHandlerMap } from '@truss/transport'
 import { TrussRuntime } from './index.js'
 
 function task(id = 'a') {
@@ -211,6 +211,48 @@ test('changed parameters conflict while equivalent canonical params replay', { t
   }
 })
 
+test('nested __proto__ own keys conflict on change or removal and replay on reorder', { timeout: 5000 }, async (t) => {
+  const runtime = new TrussRuntime({ name: 'proto-conflict' })
+  t.after(() => runtime.close())
+  const starts: string[] = []
+  registerCounter(runtime, starts)
+  const server = await runtime.listen({ token: 'token-a', ws: { host: '127.0.0.1', port: 0 } })
+  const ws = workspace(runtime, tmpdir())
+  const input = JSON.parse('{"obj":{"keep":true,"__proto__":{"x":1}}}') as Record<string, unknown>
+  const base = {
+    submissionKey: 'proto-key',
+    workspaceId: ws.id,
+    metadata: {},
+    tasks: [{ ...task(), input }]
+  }
+  const endpoint = `ws://127.0.0.1:${server.wsPort}`
+  const client = new TrussRpcClient({ endpoint, token: 'token-a' })
+  try {
+    const original = await client.call('run.submit', base)
+    const reorderedInput = JSON.parse('{"obj":{"__proto__":{"x":1},"keep":true}}') as Record<string, unknown>
+    const replayed = await client.call('run.submit', {
+      ...base,
+      tasks: [{ ...task(), input: reorderedInput }]
+    })
+    assert.equal(replayed.id, original.id)
+    const changedInput = JSON.parse('{"obj":{"keep":true,"__proto__":{"x":2}}}') as Record<string, unknown>
+    await assert.rejects(
+      client.call('run.submit', { ...base, tasks: [{ ...task(), input: changedInput }] }),
+      (error: unknown) => error instanceof TrussRpcError && error.code === 'CONFLICT'
+    )
+    const removedInput = JSON.parse('{"obj":{"keep":true}}') as Record<string, unknown>
+    await assert.rejects(
+      client.call('run.submit', { ...base, tasks: [{ ...task(), input: removedInput }] }),
+      (error: unknown) => error instanceof TrussRpcError && error.code === 'CONFLICT'
+    )
+    assert.equal(runtime.store.listRuns().length, 1)
+    assert.equal(starts.length, 1)
+    assert.equal(createdEvents(runtime, original.id), 1)
+  } finally {
+    await client.close()
+  }
+})
+
 test('caller scopes isolate keys and persist only credential digests', { timeout: 5000 }, async (t) => {
   const dataDir = tempDir(t, 'truss-scope-')
   const runtime = new TrussRuntime({ name: 'scope', dataDir })
@@ -267,7 +309,7 @@ test('caller scopes isolate keys and persist only credential digests', { timeout
   }
 })
 
-test('failed creation rolls back submission and run so retry creates a fresh run', { timeout: 5000 }, async (t) => {
+test('ignored or aborted creation writes roll back everything and retry starts once', { timeout: 15000 }, async (t) => {
   const dataDir = tempDir(t, 'truss-rollback-')
   const runtime = new TrussRuntime({ name: 'rollback', dataDir })
   t.after(() => runtime.close())
@@ -275,43 +317,63 @@ test('failed creation rolls back submission and run so retry creates a fresh run
   registerCounter(runtime, starts)
   const server = await runtime.listen({ token: 'token-a', ws: { host: '127.0.0.1', port: 0 } })
   const ws = workspace(runtime, dataDir)
-  const path = join(dataDir, 'truss.sqlite')
-  const db = new DatabaseSync(path)
+  const db = new DatabaseSync(join(dataDir, 'truss.sqlite'))
   t.after(() => db.close())
-  db.exec(`CREATE TRIGGER fail_run_created BEFORE INSERT ON events
-    WHEN json_extract(NEW.payload_json, '$.type') = 'run.created'
-    BEGIN SELECT RAISE(IGNORE); END`)
-
+  let published = 0
+  const unsubscribe = runtime.store.onEvent(() => {
+    published++
+  })
+  t.after(() => unsubscribe())
   const client = new TrussRpcClient({
     endpoint: `ws://127.0.0.1:${server.wsPort}`,
     token: 'token-a'
   })
-  const params = {
-    submissionKey: 'rollback-key',
-    workspaceId: ws.id,
-    metadata: {},
-    tasks: [task()]
-  }
-  try {
-    await assert.rejects(
-      client.call('run.submit', params),
-      (error: unknown) => error instanceof TrussRpcError && error.code === 'INTERNAL_ERROR'
-    )
-    const count = (table: string) =>
-      Number((db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count)
-    assert.deepEqual(
-      [count('runs'), count('tasks'), count('run_submissions'), count('events')],
-      [0, 0, 0, 0]
-    )
+  t.after(() => client.close())
+  const count = (table: string) =>
+    Number((db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count)
+  const snapshot = () => [count('runs'), count('tasks'), count('run_submissions'), count('events')]
 
-    db.exec('DROP TRIGGER fail_run_created')
-    const run = await client.call('run.submit', params)
-    await waitFor(() => starts.length === 1)
-    assert.equal(runtime.store.listRuns().length, 1)
-    assert.equal(runtime.store.getRun(run.id).tasks.length, 1)
-    assert.equal(createdEvents(runtime, run.id), 1)
-  } finally {
-    await client.close()
+  const targets = [
+    { name: 'run', table: 'runs', when: '' },
+    { name: 'task', table: 'tasks', when: "WHEN NEW.task_id = 'a' " },
+    { name: 'submission', table: 'run_submissions', when: '' },
+    { name: 'event', table: 'events', when: "WHEN json_extract(NEW.payload_json, '$.type') = 'run.created' " }
+  ] as const
+  for (const target of targets) {
+    for (const mode of ['IGNORE', 'ABORT'] as const) {
+      const failure = `${target.name} ${mode}`
+      const params = {
+        submissionKey: `rollback-${target.name}-${mode.toLowerCase()}`,
+        workspaceId: ws.id,
+        metadata: {},
+        tasks: [task()]
+      }
+      const action = mode === 'IGNORE' ? 'SELECT RAISE(IGNORE)' : `SELECT RAISE(ABORT, 'injected ${target.name}')`
+      db.exec(
+        `CREATE TRIGGER fail_write BEFORE INSERT ON ${target.table} ${target.when}BEGIN ${action}; END`
+      )
+      const rowsBefore = snapshot()
+      const startsBefore = starts.length
+      const publishedBefore = published
+      try {
+        await assert.rejects(
+          client.call('run.submit', params),
+          (error: unknown) => error instanceof TrussRpcError && error.code === 'INTERNAL_ERROR',
+          `${failure} must fail`
+        )
+        assert.deepEqual(snapshot(), rowsBefore, `${failure} must roll back all writes`)
+        assert.equal(starts.length, startsBefore, `${failure} must not start work`)
+        assert.equal(published, publishedBefore, `${failure} must not publish`)
+      } finally {
+        db.exec('DROP TRIGGER IF EXISTS fail_write')
+      }
+      const created = await client.call('run.submit', params)
+      await waitFor(() => starts.length === startsBefore + 1)
+      const replayed = await client.call('run.submit', params)
+      assert.equal(replayed.id, created.id, `${failure} retry must replay`)
+      assert.equal(starts.length, startsBefore + 1, `${failure} must start once`)
+      assert.equal(createdEvents(runtime, created.id), 1, `${failure} must record one creation`)
+    }
   }
 })
 
@@ -368,6 +430,35 @@ test('version 1 stores migrate and keep legacy runs plus keyless run.create', { 
   } finally {
     await client.close()
   }
+})
+
+test('legacy handler contexts still work and run.submit rejects missing scope', { timeout: 5000 }, async (t) => {
+  const runtime = new TrussRuntime({ name: 'handler-context' })
+  t.after(() => runtime.close())
+  const starts: string[] = []
+  registerCounter(runtime, starts)
+  const ws = workspace(runtime, tmpdir())
+  const handlers: RpcHandlerMap = runtime.createRpcHandlers()
+  const legacy = { signal: new AbortController().signal, connectionId: 'legacy' }
+  const info = await handlers['node.info']?.({}, legacy)
+  assert.equal(info?.nodeId, runtime.identity.nodeId)
+
+  const params = {
+    submissionKey: 'missing-scope-key',
+    workspaceId: ws.id,
+    metadata: {},
+    tasks: [task()]
+  }
+  const isUnauthorized = (error: unknown) =>
+    error instanceof TrussRpcError && error.code === 'UNAUTHORIZED'
+  await assert.rejects(async () => await handlers['run.submit']!(params, legacy), isUnauthorized)
+  await assert.rejects(
+    async () => await handlers['run.submit']!(params, { ...legacy, callerScope: '' }),
+    isUnauthorized
+  )
+  assert.equal(runtime.store.listRuns().length, 0)
+  assert.equal(runtime.store.listEvents({}).length, 0)
+  assert.equal(starts.length, 0)
 })
 
 test('legacy servers reject run.submit instead of creating a normal run', { timeout: 5000 }, async (t) => {
