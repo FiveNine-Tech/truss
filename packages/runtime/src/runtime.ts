@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import {
   RPC_PROTOCOL_VERSION,
   type Artifact,
@@ -22,6 +23,7 @@ import {
 } from '@truss/orchestrator'
 import { FederationManager } from './federation.js'
 import { loadOrCreateNodeIdentity, type NodeIdentity } from './identity.js'
+import { acquireOwnership } from './ownership.js'
 
 export interface TrussRuntimeOptions {
   name: string
@@ -43,42 +45,50 @@ export class TrussRuntime {
   private readonly executors = new Map<string, WorkerExecutor>()
   private readonly plugins: TrussPlugin[] = []
   private readonly hostedDispatches = new Map<string, WorkerHandle>()
+  private readonly ownership?: DatabaseSync
+  private starting?: Promise<void>
+  private closing?: Promise<void>
   private server: TrussRpcServer | null = null
 
   constructor(options: TrussRuntimeOptions) {
     this.name = options.name
     this.capabilities = [...(options.capabilities ?? [])]
-    this.identity = loadOrCreateNodeIdentity(options.dataDir)
+    const dataDir = options.dataDir && options.dataDir !== ':memory:' ? options.dataDir : undefined
+    if (dataDir) this.ownership = acquireOwnership(dataDir)
+    let store: TrussStore | undefined
+    try {
+      this.identity = loadOrCreateNodeIdentity(dataDir)
+      store = new TrussStore(dataDir ? join(dataDir, 'truss.sqlite') : ':memory:')
+      this.store = store
 
-    const dbPath =
-      options.dataDir && options.dataDir !== ':memory:'
-        ? join(options.dataDir, 'truss.sqlite')
-        : ':memory:'
-    this.store = new TrussStore(dbPath)
-
-    this.federation = new FederationManager({
-      onPeerConnected: (peer) => {
-        this.store.appendEvent({ type: 'peer.connected', peer })
-      },
-      onPeerDisconnected: (nodeId) => {
-        this.store.appendEvent({ type: 'peer.disconnected', nodeId })
-      }
-    })
-
-    const runner: DispatchRunner = {
-      startDispatch: (params, onEvent, onAssigned) => this.dispatchTask(params, onEvent, onAssigned)
-    }
-
-    this.orchestrator = new TrussOrchestrator(this.store, runner, {
-      onArtifactCreated: async (artifact: Artifact) => {
-        for (const plugin of this.plugins) {
-          await plugin.hooks?.afterArtifact?.(artifact)
+      this.federation = new FederationManager({
+        onPeerConnected: (peer) => {
+          this.store.appendEvent({ type: 'peer.connected', peer })
+        },
+        onPeerDisconnected: (nodeId) => {
+          this.store.appendEvent({ type: 'peer.disconnected', nodeId })
         }
-      }
-    })
+      })
 
-    for (const plugin of options.plugins ?? []) {
-      this.registerPlugin(plugin)
+      const runner: DispatchRunner = {
+        startDispatch: (params, onEvent, onAssigned) => this.dispatchTask(params, onEvent, onAssigned)
+      }
+
+      this.orchestrator = new TrussOrchestrator(this.store, runner, {
+        onArtifactCreated: async (artifact: Artifact) => {
+          for (const plugin of this.plugins) {
+            await plugin.hooks?.afterArtifact?.(artifact)
+          }
+        }
+      })
+
+      for (const plugin of options.plugins ?? []) {
+        this.registerPlugin(plugin)
+      }
+    } catch (error) {
+      store?.close()
+      this.ownership?.close()
+      throw error
     }
   }
 
@@ -309,6 +319,7 @@ export class TrussRuntime {
   }
 
   async listen(options: Omit<TrussRpcServerOptions, 'handlers'>): Promise<TrussRpcServer> {
+    if (this.closing) throw new TrussRpcError('CONFLICT', 'Runtime is closing or closed')
     if (this.server) {
       throw new TrussRpcError('CONFLICT', 'Runtime RPC server is already listening')
     }
@@ -316,12 +327,23 @@ export class TrussRuntime {
       ...options,
       handlers: this.createRpcHandlers()
     })
-    await server.start()
     this.server = server
-    return server
+    try {
+      this.starting = server.start()
+      await this.starting
+      return server
+    } catch (error) {
+      await this.close()
+      throw error
+    }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return this.closing ??= this.shutdown()
+  }
+
+  private async shutdown(): Promise<void> {
+    await this.starting?.catch(() => {})
     await this.orchestrator.close()
     const hosted = [...this.hostedDispatches.values()]
     this.hostedDispatches.clear()
@@ -333,6 +355,7 @@ export class TrussRuntime {
       await server.stop()
     }
     this.store.close()
+    this.ownership?.close()
   }
 
   private async dispatchTask(

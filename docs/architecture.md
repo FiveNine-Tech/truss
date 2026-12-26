@@ -65,6 +65,10 @@ Industry packages register domain-specific executors without touching core code:
 
 ## 4. Orchestration State Machine
 
+Only one `TrussRuntime` can own a persistent data directory on a local filesystem. Connect clients to its RPC endpoint or use a separate directory. Before opening the identity or store, the runtime takes an exclusive SQLite transaction on `runtime-lock.sqlite`. Leave this file in place. Closing the runtime or exiting the process releases the lock. A failed listener startup closes the runtime. Taking ownership after a crash does not resume interrupted tasks.
+
+Ephemeral runtimes and direct `TrussStore` connections bypass this lock. Network filesystems and concurrent daemons that ignore the lock are unsupported.
+
 Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`, and `Event` is durably persisted in SQLite (`node:sqlite` in WAL mode):
 
 - Tasks start `pending` and transition to `ready` once every task in `dependsOn` reaches `succeeded`.
