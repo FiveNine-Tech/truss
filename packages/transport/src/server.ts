@@ -5,6 +5,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import {
   ClientWireFrameSchema,
   RPC_METHODS,
+  type RpcErrorBody,
   type RpcMethodName,
   type RpcParamsOutput,
   type RpcResult,
@@ -151,7 +152,7 @@ export class TrussRpcServer {
     }
 
     ws.on('message', (raw) => {
-      void this.processRawFrame(raw.toString('utf8'), connectionId, controllers, sendFrame)
+      void this.processRawFrame(raw.toString('utf8'), connectionId, controllers, sendFrame, () => ws.terminate())
     })
 
     ws.on('close', () => {
@@ -182,7 +183,7 @@ export class TrussRpcServer {
         const line = buffer.slice(0, idx).trim()
         buffer = buffer.slice(idx + 1)
         if (line.length > 0) {
-          void this.processRawFrame(line, connectionId, controllers, sendFrame)
+          void this.processRawFrame(line, connectionId, controllers, sendFrame, () => socket.destroy())
         }
         idx = buffer.indexOf('\n')
       }
@@ -201,7 +202,8 @@ export class TrussRpcServer {
     raw: string,
     connectionId: string,
     controllers: Map<string, AbortController>,
-    sendFrame: (frame: ServerWireFrame) => void
+    sendFrame: (frame: ServerWireFrame) => void,
+    disconnect: () => void
   ): Promise<void> {
     let parsedJson: unknown
     try {
@@ -225,10 +227,19 @@ export class TrussRpcServer {
       return
     }
 
+    const sendStreamError = (error: RpcErrorBody): void => {
+      try {
+        sendFrame({ kind: 'stream_end', id: frame.id, error })
+      } catch {
+        // Only a disconnect can wake the subscriber if the error frame also fails.
+        disconnect()
+      }
+    }
+
     if (!constantTimeTokenEquals(frame.token, this.token)) {
       const err = new TrussRpcError('UNAUTHORIZED', 'Invalid or missing auth token').toBody()
       if (frame.stream) {
-        sendFrame({ kind: 'stream_end', id: frame.id, error: err })
+        sendStreamError(err)
       } else {
         sendFrame({ kind: 'response', id: frame.id, ok: false, error: err })
       }
@@ -238,7 +249,7 @@ export class TrussRpcServer {
     if (!(frame.method in RPC_METHODS)) {
       const err = new TrussRpcError('METHOD_NOT_FOUND', `Unknown RPC method: ${frame.method}`).toBody()
       if (frame.stream) {
-        sendFrame({ kind: 'stream_end', id: frame.id, error: err })
+        sendStreamError(err)
       } else {
         sendFrame({ kind: 'response', id: frame.id, ok: false, error: err })
       }
@@ -251,7 +262,7 @@ export class TrussRpcServer {
     if (!handler) {
       const err = new TrussRpcError('METHOD_NOT_FOUND', `Method not implemented: ${methodName}`).toBody()
       if ('streaming' in spec && spec.streaming) {
-        sendFrame({ kind: 'stream_end', id: frame.id, error: err })
+        sendStreamError(err)
       } else {
         sendFrame({ kind: 'response', id: frame.id, ok: false, error: err })
       }
@@ -264,7 +275,7 @@ export class TrussRpcServer {
         issues: validatedParams.error.issues
       }).toBody()
       if ('streaming' in spec && spec.streaming) {
-        sendFrame({ kind: 'stream_end', id: frame.id, error: err })
+        sendStreamError(err)
       } else {
         sendFrame({ kind: 'response', id: frame.id, ok: false, error: err })
       }
@@ -298,7 +309,7 @@ export class TrussRpcServer {
     } catch (error) {
       const errBody = toRpcErrorBody(error)
       if ('streaming' in spec && spec.streaming) {
-        sendFrame({ kind: 'stream_end', id: frame.id, error: errBody })
+        sendStreamError(errBody)
       } else {
         sendFrame({ kind: 'response', id: frame.id, ok: false, error: errBody })
       }

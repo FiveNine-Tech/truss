@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import type { GateRecord, RuntimeEventEnvelope, WorkerLaunchContext } from '@truss/protocol'
+import { TrussOrchestrator, TrussStore } from '@truss/orchestrator'
 import { TrussRuntime } from './index.js'
 
 async function fixture(
@@ -15,28 +16,43 @@ async function fixture(
 ) {
   const dataDir = mkdtempSync(join(tmpdir(), 'truss-gate-'))
   const runtime = new TrussRuntime({ dataDir, name: 'first' })
-  const second = new TrussRuntime({ dataDir, name: 'second' })
-  const db = new DatabaseSync(join(dataDir, 'truss.sqlite'))
+  const path = join(dataDir, 'truss.sqlite')
+  const db = new DatabaseSync(path)
+  const starts: WorkerLaunchContext[] = []
+  const live: RuntimeEventEnvelope[] = []
+  async function start(ctx: WorkerLaunchContext) {
+    starts.push(ctx)
+    return { dispatchId: ctx.dispatchId, async cancel() {} }
+  }
+  runtime.registerExecutor({ kind: 'test.worker', start })
+
+  // Race independent store connections without opening a second runtime.
+  const connection = new TrussStore(path)
+  const second = {
+    store: connection,
+    orchestrator: new TrussOrchestrator(connection, {
+      async startDispatch(params, onEvent, onAssigned) {
+        const { nodeId } = runtime.identity
+        onAssigned?.(nodeId)
+        const handle = await start({
+          ...params, nodeId, signal: new AbortController().signal, emit: event => onEvent(event, nodeId)
+        })
+        return { nodeId, handle }
+      }
+    })
+  }
+  for (const node of [runtime, second]) {
+    node.store.onEvent((event) => live.push(event))
+  }
   t.after(async () => {
     await setImmediate()
     db.close()
-    await second.close()
+    await second.orchestrator.close()
+    connection.close()
     await runtime.close()
     rmSync(dataDir, { recursive: true, force: true })
   })
 
-  const starts: WorkerLaunchContext[] = []
-  const live: RuntimeEventEnvelope[] = []
-  for (const node of [runtime, second]) {
-    node.store.onEvent((event) => live.push(event))
-    node.registerExecutor({
-      kind: 'test.worker',
-      async start(ctx) {
-        starts.push(ctx)
-        return { dispatchId: ctx.dispatchId, async cancel() {} }
-      }
-    })
-  }
   const { store, orchestrator } = runtime
   const workspace = store.createWorkspace({
     name: 'gate', domain: 'test', nodeId: runtime.identity.nodeId, rootPath: dataDir, metadata: {}
@@ -62,7 +78,7 @@ async function fixture(
   })
   const gateId = store.listGates({ runId })[0]!.id
   const answer = { gateId, decision: 'approve', resolvedBy: 'operator' } as const
-  return { db, store, orchestrator, second, runId, starts, live, complete, current, task, events, snapshot, answer }
+  return { runtime, db, store, orchestrator, second, runId, starts, live, complete, current, task, events, snapshot, answer }
 }
 
 for (const cancel of [true, false]) {
@@ -204,8 +220,8 @@ test('a before gate cannot authorize a later attempt', async (t) => {
 })
 
 test('a synchronous worker can receive approval before its start returns', async (t) => {
-  const { second, answer, runId, live, events } = await fixture(t)
-  second.registerExecutor({
+  const { runtime, answer, runId, live, events } = await fixture(t)
+  runtime.registerExecutor({
     kind: 'test.worker',
     async start({ emit, dispatchId }) {
       emit({ type: 'completed', summary: 'done', ts: Date.now() })
@@ -213,15 +229,15 @@ test('a synchronous worker can receive approval before its start returns', async
     }
   })
   let approval: GateRecord | undefined
-  second.store.onEvent(({ event }) => {
+  runtime.store.onEvent(({ event }) => {
     if (event.type !== 'gate.opened') return
-    approval = second.orchestrator.resolveGate({ ...answer, gateId: event.gate.id })
+    approval = runtime.orchestrator.resolveGate({ ...answer, gateId: event.gate.id })
   })
-  second.orchestrator.resolveGate(answer)
+  runtime.orchestrator.resolveGate(answer)
   assert.equal(approval?.status, 'approved')
   await setImmediate()
-  assert.equal(second.store.getRun(runId).status, 'succeeded')
-  assert.deepEqual(second.orchestrator.resolveGate({ ...answer, gateId: approval.id }), approval)
+  assert.equal(runtime.store.getRun(runId).status, 'succeeded')
+  assert.deepEqual(runtime.orchestrator.resolveGate({ ...answer, gateId: approval.id }), approval)
   assert.deepEqual(live, events())
 })
 

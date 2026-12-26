@@ -45,7 +45,7 @@ All RPC calls are validated against `@truss/protocol` Zod schemas and return typ
 - `gate.list` / `gate.resolve` — Inspect pending human decision gates and submit `approve` / `reject` / `revise`.
 - `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
 - `mailbox.send` / `mailbox.list` — Send and read structured inter-agent messages within a run.
-- `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`). A failed send ends only that subscription. Reconnect with the last received sequence to replay missed events.
+- `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`). If sending an event throws synchronously, the server sends a stream error frame to end only that subscription. If sending the error frame also throws, the server closes that connection. Other connections stay open. Reconnect with the last received sequence to replay missed events.
 - `federation.dispatch` (Internal peer-to-peer streaming RPC) — Executes a task on a remote `trussd` peer and streams `WorkerEvent`s back to the coordinator node.
 
 ### 3.2 Extension SPI (`TrussPlugin` & `WorkerExecutor`)
@@ -64,6 +64,12 @@ Industry packages register domain-specific executors without touching core code:
 ---
 
 ## 4. Orchestration State Machine
+
+Only one `TrussRuntime` can own a persistent data directory on a local filesystem. Connect clients to its RPC endpoint or use a separate directory. Before opening the identity or store, the runtime exclusively locks `runtime-lock.sqlite` through the native `fs-native-extensions` binding. On Linux the lock belongs to the open file description, so reading the file through another descriptor is safe. Leave this file in place. Closing the runtime or exiting the process releases the lock. A failed listener startup closes the runtime. Taking ownership after a crash does not resume interrupted tasks.
+
+Ephemeral runtimes and direct `TrussStore` connections bypass this lock. Network filesystems and concurrent daemons that ignore the lock are unsupported.
+
+The store tracks the schema of `truss.sqlite` with SQLite’s `user_version`. Version 1 accepts empty databases and compatible unversioned 0.1.0 stores. It creates missing tables without validating or repairing existing table layouts. Only pending migrations acquire a writer lock and recheck the version under that lock. Schema changes and version updates commit together. A newer schema stops startup before the store changes journal mode.
 
 Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`, and `Event` is durably persisted in SQLite (`node:sqlite` in WAL mode):
 

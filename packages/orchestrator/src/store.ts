@@ -55,11 +55,16 @@ export class TrussStore {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath, { timeout: WRITE_TIMEOUT_MS })
-    if (dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;')
+    try {
+      this.db.exec('PRAGMA foreign_keys = ON;')
+      this.migrateSchema()
+      if (dbPath !== ':memory:') {
+        this.db.exec('PRAGMA journal_mode = WAL;')
+      }
+    } catch (error) {
+      this.db.close()
+      throw error
     }
-    this.db.exec('PRAGMA foreign_keys = ON;')
-    this.initSchema()
   }
 
   close(): void {
@@ -99,7 +104,9 @@ export class TrussStore {
     const errors: unknown[] = []
     try {
       for (const stored of events) {
-        for (const { listener, runId, workspaceId } of this.eventListeners) {
+        for (const entry of [...this.eventListeners]) {
+          if (!this.eventListeners.has(entry)) continue
+          const { listener, runId, workspaceId } = entry
           if (runId !== undefined && runId !== stored.runId) continue
           if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
           try {
@@ -420,15 +427,25 @@ export class TrussStore {
     error: string | null = null
   ): TaskRecord | undefined {
     // An event listener can reenter scheduling before this pass reaches the task.
-    const row = this.db
-      .prepare(
-        `UPDATE tasks SET status = ?, error = ?, updated_at = ?
-         WHERE run_id = ? AND task_id = ? AND status = 'pending'
-           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-         RETURNING *`
+    const result = this.transaction(() => {
+      const row = this.db
+        .prepare(
+          `UPDATE tasks SET status = ?, error = ?, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'pending'
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           RETURNING *, (SELECT workspace_id FROM runs WHERE id = tasks.run_id) AS workspace_id`
+        )
+        .get(status, error, new Date().toISOString(), runId, taskId)
+      if (!row) return
+      const event = this.insertEvent(
+        { type: 'task.status', runId, taskId, status, ...(error !== null ? { error } : {}) },
+        { runId, workspaceId: String(row.workspace_id) }
       )
-      .get(status, error, new Date().toISOString(), runId, taskId)
-    return row && this.mapTask(row)
+      return { task: this.mapTask(row), event }
+    })
+    if (!result) return
+    this.publish(result.event)
+    return result.task
   }
 
   listTasksForRun(runId: string): TaskRecord[] {
@@ -506,8 +523,8 @@ export class TrussStore {
     return true
   }
 
-  private transaction<T>(write: () => T): T {
-    this.db.exec('BEGIN')
+  private transaction<T>(write: () => T, mode: 'DEFERRED' | 'IMMEDIATE' = 'DEFERRED'): T {
+    this.db.exec(`BEGIN ${mode}`)
     try {
       const result = write()
       this.db.exec('COMMIT')
@@ -681,9 +698,8 @@ export class TrussStore {
     prompt: string
   ): GateRecord | undefined {
     // A reentrant scheduler may already have gated or started this task.
-    this.db.exec('BEGIN')
-    try {
-      const { changes } = this.db
+    const result = this.transaction(() => {
+      const row = this.db
         .prepare(
           `UPDATE tasks SET status = 'awaiting_gate', updated_at = ?
            WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
@@ -691,16 +707,20 @@ export class TrussStore {
              AND NOT EXISTS (
                SELECT 1 FROM gates WHERE run_id = tasks.run_id AND task_id = tasks.task_id
                  AND phase = 'before' AND status IN ('open', 'approved')
-             )`
+             )
+           RETURNING (SELECT workspace_id FROM runs WHERE id = tasks.run_id) AS workspace_id`
         )
-        .run(new Date().toISOString(), runId, taskId, expectedAttempts)
-      const gate = changes ? this.createGate({ runId, taskId, phase: 'before', prompt }) : undefined
-      this.db.exec('COMMIT')
-      return gate
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+        .get(new Date().toISOString(), runId, taskId, expectedAttempts)
+      if (!row) return
+      const gate = this.createGate({ runId, taskId, phase: 'before', prompt })
+      const scope = { runId, workspaceId: String(row.workspace_id) }
+      const status = this.insertEvent({ type: 'task.status', runId, taskId, status: 'awaiting_gate' }, scope)
+      const opened = this.insertEvent({ type: 'gate.opened', gate }, scope)
+      return { gate, status, opened }
+    })
+    if (!result) return
+    this.publish(result.status, result.opened)
+    return result.gate
   }
 
   createGate(input: {
@@ -1128,7 +1148,35 @@ export class TrussStore {
 
   // --- Private Helpers ---
 
-  private initSchema(): void {
+  private migrateSchema(): void {
+    const migrations = [() => this.createSchemaV1()]
+    const readVersion = () => {
+      const version = this.db.prepare('PRAGMA user_version').get()?.user_version
+      if (typeof version !== 'number' || version < 0) {
+        throw new Error(`Invalid Truss schema version ${version}`)
+      }
+      if (version > migrations.length) {
+        throw new Error(`Truss schema version ${version} is newer than supported version ${migrations.length}`)
+      }
+      return version
+    }
+    if (readVersion() === migrations.length) return
+
+    // Another direct opener may finish migrating while we wait for the writer lock.
+    this.db.exec('PRAGMA busy_timeout = 1000')
+    this.transaction(() => {
+      const version = readVersion()
+      for (const [index, migrate] of migrations.entries()) {
+        if (index < version) continue
+        migrate()
+        this.db.exec(`PRAGMA user_version = ${index + 1}`)
+      }
+    }, 'IMMEDIATE')
+    this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`)
+  }
+
+  // Both empty databases and unversioned 0.1.0 stores start at version zero.
+  private createSchemaV1(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY,
