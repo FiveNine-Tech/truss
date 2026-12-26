@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { TrussRuntime } from '@truss/runtime'
+import { removeManagedLocalTokenFile, TrussRuntime, writeLocalTokenFile } from '@truss/runtime'
 import { createBeamPlugin } from './workers.js'
 
 const { values } = parseArgs({
@@ -17,9 +17,17 @@ const { values } = parseArgs({
 
 const dataDir = values['data-dir']
 if (!dataDir) throw new Error('--data-dir is required')
+if (dataDir === ':memory:') {
+  throw new Error('Beam host requires a persistent --data-dir; :memory: is not supported')
+}
 const hostDataDir = dataDir
 
-const token = values.token ?? randomBytes(24).toString('base64url')
+const configuredToken = values.token ?? process.env.TRUSS_TOKEN
+if (configuredToken !== undefined && configuredToken.length === 0) {
+  throw new Error('Auth token must not be empty')
+}
+const generatedToken = configuredToken === undefined
+const token = configuredToken ?? randomBytes(24).toString('base64url')
 const beamPlugin = createBeamPlugin()
 const runtime = new TrussRuntime({
   name: values.name,
@@ -32,6 +40,18 @@ const server = await runtime.listen({
   token,
   ws: { host: values.host, port: Number(values.port) }
 })
+
+let tokenFile: string | undefined
+if (generatedToken) {
+  try {
+    tokenFile = writeLocalTokenFile(hostDataDir, token)
+  } catch (error) {
+    await runtime.close().catch(() => {})
+    throw error
+  }
+} else {
+  removeManagedLocalTokenFile(hostDataDir)
+}
 
 let closing = false
 async function shutdown(): Promise<void> {
@@ -66,7 +86,7 @@ console.log(
     name: info.name,
     fingerprint: info.fingerprint,
     wsUrl: `ws://${values.host}:${server.wsPort}`,
-    token,
+    ...(tokenFile ? { tokenFile } : {}),
     capabilities: info.capabilities,
     executors: info.executors
   })

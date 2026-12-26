@@ -26,7 +26,7 @@ interface HostReady {
   name: string
   fingerprint: string
   wsUrl: string
-  token: string
+  tokenFile?: string
   capabilities: string[]
   executors: string[]
 }
@@ -36,6 +36,7 @@ interface HostProcess {
   ready: HostReady
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   stderr: () => string
+  stdout: () => string
 }
 
 interface HostShutdownStatus {
@@ -77,14 +78,12 @@ function startHost(dataDir: string, token: string): Promise<HostProcess> {
       hostEntry,
       '--data-dir',
       dataDir,
-      '--token',
-      token,
       '--host',
       '127.0.0.1',
       '--port',
       '0'
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    { env: { ...process.env, TRUSS_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'] }
   )
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
     child.once('close', (code, signal) => resolveExit({ code, signal }))
@@ -98,6 +97,7 @@ function startHost(dataDir: string, token: string): Promise<HostProcess> {
 
   return new Promise<HostProcess>((resolveReady, rejectReady) => {
     let buffer = ''
+    let stdout = ''
     let settled = false
     const timer = setTimeout(() => {
       if (settled) return
@@ -106,6 +106,7 @@ function startHost(dataDir: string, token: string): Promise<HostProcess> {
       rejectReady(new Error(`Stage host startup timed out. stderr: ${stderr}`))
     }, 5_000)
     child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk
       buffer += chunk
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? ''
@@ -116,7 +117,7 @@ function startHost(dataDir: string, token: string): Promise<HostProcess> {
           if (message.status !== 'ready') throw new Error('Host did not report readiness')
           settled = true
           clearTimeout(timer)
-          resolveReady({ child, ready: message, exited, stderr: () => stderr })
+          resolveReady({ child, ready: message, exited, stderr: () => stderr, stdout: () => stdout })
         } catch (error) {
           settled = true
           clearTimeout(timer)
@@ -148,7 +149,9 @@ function startHost(dataDir: string, token: string): Promise<HostProcess> {
 
 function assertStageHost(host: HostProcess, token: string, expected?: HostReady): void {
   assert.equal(host.ready.status, 'ready')
-  assert.equal(host.ready.token, token)
+  assert.equal(Object.hasOwn(host.ready, 'token'), false, 'Stage host readiness must not expose the auth token')
+  assert.equal(Object.hasOwn(host.ready, 'tokenFile'), false, 'Explicit token must not write a handoff file')
+  assert.equal(host.stdout().includes(token) || host.stderr().includes(token), false, 'Stage host output must not include the auth token')
   assert.match(host.ready.wsUrl, /^ws:\/\/127\.0\.0\.1:[1-9]\d*$/)
   assert.deepEqual(host.ready.executors, ['stage.export', 'stage.normalize'])
   assert(host.ready.executors.every((kind) => !kind.startsWith('mock.')))

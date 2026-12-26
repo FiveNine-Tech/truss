@@ -140,12 +140,33 @@ The script checks four-part CSV validation, review revision, restart and cursor 
 
 ### Run a Standalone `trussd` Node & Query via CLI
 
+Pass the auth token explicitly with `--token` / `TRUSS_TOKEN`, or omit it to let
+`trussd` generate one. A generated token is written to an owner-only `token`
+file in the data directory (or a private temporary directory for an ephemeral
+node), and the readiness JSON reports its path as `tokenFile`. Each handoff
+file is written to an exclusive temporary file and published by atomic rename;
+the token and metadata pair is not a single atomic transaction. Managed files
+rotate on restart, while collisions or links at the token path are rejected
+without modifying them. Rollback fallback stages the previous file privately
+and publishes it with an exclusive link when rename fails. If restoration is
+incomplete, startup fails with a credential-free diagnostic and retains paired
+recovery backups instead of publishing a lone token. Hard kills or power loss
+can leave temporary or recovery files behind. Readiness, logs, connection output and errors never
+include the token value. New data directories are created `0700` and handoff
+files `0600`; existing directories keep their permissions. Local file modes
+apply on POSIX; Windows relies on local ACLs and was not tested, and explicit
+command-line tokens can remain visible to local process listings.
+
 ```bash
 # Terminal 1: start a headless node with built-in mock workers enabled
-pnpm --filter @truss/trussd start -- --name local-node --port 7420 --token dev-secret --mock-workers
+# Omit --token to receive a generated token through the readiness tokenFile path.
+pnpm --filter @truss/trussd start -- --name local-node --port 7420 --data-dir .truss/node --mock-workers
 
-# Terminal 2: inspect node info via truss-cli
-pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420 --token dev-secret
+# Terminal 2: read the generated token file from the data directory
+TRUSS_TOKEN="$(cat .truss/node/token)" pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
+
+# Explicit tokens remain available through --token or TRUSS_TOKEN
+TRUSS_TOKEN=dev-secret pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
 ```
 
 ---

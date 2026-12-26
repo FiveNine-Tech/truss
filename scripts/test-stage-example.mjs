@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSyn
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { verifyExampleHostBootstrap } from './example-host-bootstrap.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const libraries = ['protocol', 'transport', 'orchestrator', 'runtime', 'sdk']
@@ -474,6 +475,7 @@ async function main() {
   installArchives()
   console.log('Compiling the strict TypeScript Stage client and trusted host')
   compileExample()
+  await verifyExampleHostBootstrap({ dir, env, label: 'Stage' })
   await regressionTests()
 
   const counts = new Map([
