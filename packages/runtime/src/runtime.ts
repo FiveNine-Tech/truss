@@ -66,7 +66,7 @@ export class TrussRuntime {
     })
 
     const runner: DispatchRunner = {
-      startDispatch: (params, onEvent) => this.dispatchTask(params, onEvent)
+      startDispatch: (params, onEvent, onAssigned) => this.dispatchTask(params, onEvent, onAssigned)
     }
 
     this.orchestrator = new TrussOrchestrator(this.store, runner, {
@@ -337,7 +337,8 @@ export class TrussRuntime {
 
   private async dispatchTask(
     params: DispatchStartParams,
-    onEvent: (event: WorkerEvent, nodeId: string) => void
+    onEvent: (event: WorkerEvent, nodeId: string) => void,
+    onAssigned?: (nodeId: string) => void
   ): Promise<{ nodeId: string; handle: WorkerHandle }> {
     for (const plugin of this.plugins) {
       await plugin.hooks?.beforeDispatch?.({
@@ -361,6 +362,7 @@ export class TrussRuntime {
       if (!peer) {
         throw new TrussRpcError('PEER_UNAVAILABLE', `Target node unavailable: ${explicitTarget}`)
       }
+      onAssigned?.(peer.record.nodeId)
       return await this.federation.dispatchOnPeer(peer, params, onEvent)
     }
 
@@ -373,6 +375,7 @@ export class TrussRuntime {
     const localMatchesCaps = requiredCaps.every((cap) => this.capabilities.includes(cap))
 
     if (localExecutor && localMatchesCaps) {
+      onAssigned?.(this.identity.nodeId)
       const controller = new AbortController()
       const handle = await localExecutor.start({
         runId: params.runId,
@@ -402,6 +405,7 @@ export class TrussRuntime {
     if (!wantsLocal) {
       const peer = this.federation.resolvePeer(params.executorKind, params.target)
       if (peer) {
+        onAssigned?.(peer.record.nodeId)
         return await this.federation.dispatchOnPeer(peer, params, onEvent)
       }
     }

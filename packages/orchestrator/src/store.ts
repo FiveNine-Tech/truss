@@ -312,17 +312,50 @@ export class TrussStore {
     expectedAttempts: number,
     dispatchId: string
   ): TaskRecord | undefined {
-    const row = this.db
-      .prepare(
-        `UPDATE tasks
-         SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
-             error = NULL, updated_at = ?
-         WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
-           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-         RETURNING *`
-      )
-      .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
-    return row && this.mapTask(row)
+    return this.transaction(() => {
+      const row = this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
+               assigned_node_id = NULL, error = NULL, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           RETURNING *`
+        )
+        .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
+      if (!row) return
+      const task = this.mapTask(row)
+      // Placement follows plugin hooks. The existing NOT NULL column uses '' until then.
+      this.recordDispatch({ runId, taskId, dispatchId, attempt: task.attempts, nodeId: '' })
+      return task
+    })
+  }
+
+  private transaction<T>(write: () => T): T {
+    this.db.exec('BEGIN')
+    try {
+      const result = write()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  assignDispatchNode(runId: string, taskId: string, dispatchId: string, nodeId: string): void {
+    this.transaction(() => {
+      const task = this.db
+        .prepare(
+          `UPDATE tasks SET assigned_node_id = ?, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND current_dispatch_id = ? AND status = 'running'`
+        )
+        .run(nodeId, new Date().toISOString(), runId, taskId, dispatchId)
+      const dispatch = this.db
+        .prepare(`UPDATE dispatches SET node_id = ? WHERE id = ? AND status = 'running'`)
+        .run(nodeId, dispatchId)
+      if (!task.changes || !dispatch.changes) throw new Error(`Cannot assign dispatch ${dispatchId}`)
+    })
   }
 
   updateTask(
@@ -383,12 +416,13 @@ export class TrussStore {
     attempt: number
   }): void {
     const now = new Date().toISOString()
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO dispatches (id, run_id, task_id, node_id, attempt, status, started_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(input.dispatchId, input.runId, input.taskId, input.nodeId, input.attempt, 'running', now)
+    if (!result.changes) throw new Error(`Cannot record dispatch ${input.dispatchId}`)
   }
 
   finishDispatch(dispatchId: string, status: 'succeeded' | 'failed' | 'cancelled'): void {

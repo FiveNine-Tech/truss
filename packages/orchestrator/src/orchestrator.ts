@@ -29,12 +29,20 @@ export interface DispatchStartParams {
 export interface DispatchRunner {
   startDispatch(
     params: DispatchStartParams,
-    onEvent: (event: WorkerEvent, nodeId: string) => void
+    onEvent: (event: WorkerEvent, nodeId: string) => void,
+    onAssigned?: (nodeId: string) => void
   ): Promise<{ nodeId: string; handle: WorkerHandle }>
 }
 
 export interface OrchestratorHooks {
   onArtifactCreated?(artifact: Artifact): Promise<void> | void
+}
+
+function isActiveDispatch(task: TaskRecord, dispatchId: string): boolean {
+  return (
+    task.currentDispatchId === dispatchId &&
+    (task.status === 'running' || task.status === 'paused_question')
+  )
 }
 
 export class TrussOrchestrator {
@@ -279,8 +287,27 @@ export class TrussOrchestrator {
   private async launchTask(run: RunRecord, workspace: Workspace, candidate: TaskRecord): Promise<void> {
     const dispatchId = `dsp_${randomUUID().slice(0, 12)}`
     // A worker can reenter scheduling and start a retry before an earlier start returns.
-    const task = this.store.claimReadyTask(run.id, candidate.taskId, candidate.attempts, dispatchId)
+    let task
+    try {
+      task = this.store.claimReadyTask(run.id, candidate.taskId, candidate.attempts, dispatchId)
+    } catch (error) {
+      // No attempt exists to fail. Leave the task ready for the next scheduling pass.
+      process.emitWarning(`Cannot claim ${run.id}/${candidate.taskId}: ${error}`)
+      return
+    }
     if (!task) return
+
+    // Older runners first report placement with an event or the returned handle.
+    let awaitingPlacement = true
+    const onAssigned = (nodeId: string) => {
+      if (!awaitingPlacement) return
+      this.store.assignDispatchNode(run.id, task.taskId, dispatchId, nodeId)
+      awaitingPlacement = false
+      this.store.appendEvent(
+        { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'running', nodeId, dispatchId },
+        { runId: run.id, workspaceId: run.workspaceId }
+      )
+    }
 
     try {
       const upstreamArtifacts = this.store.listArtifactsForTasks(run.id, task.dependsOn)
@@ -296,6 +323,7 @@ export class TrussOrchestrator {
           upstreamArtifacts
         },
         (event, eventNodeId) => {
+          onAssigned(eventNodeId)
           void this.handleWorkerEvent(
             run.id,
             run.workspaceId,
@@ -304,35 +332,16 @@ export class TrussOrchestrator {
             eventNodeId,
             event
           )
-        }
+        },
+        onAssigned
       )
-      this.store.recordDispatch({
-        dispatchId,
-        runId: run.id,
-        taskId: task.taskId,
-        nodeId,
-        attempt: task.attempts
-      })
       const latest = this.store.getTask(run.id, task.taskId)
-      if (
-        latest.currentDispatchId === dispatchId &&
-        (latest.status === 'running' || latest.status === 'paused_question')
-      ) {
+      if (isActiveDispatch(latest, dispatchId)) {
+        onAssigned(nodeId)
         this.activeHandles.set(dispatchId, handle)
       }
-      this.store.updateTask(run.id, task.taskId, { assignedNodeId: nodeId })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId: run.id,
-          taskId: task.taskId,
-          status: latest.status,
-          nodeId,
-          dispatchId
-        },
-        { runId: run.id, workspaceId: run.workspaceId }
-      )
     } catch (error) {
+      awaitingPlacement = false
       const message = error instanceof Error ? error.message : String(error)
       this.handleDispatchFailure(run.id, run.workspaceId, task.taskId, dispatchId, message, false)
     }
@@ -347,7 +356,7 @@ export class TrussOrchestrator {
     event: WorkerEvent
   ): Promise<void> {
     const task = this.store.getTask(runId, taskId)
-    if (task.currentDispatchId !== dispatchId) return
+    if (!isActiveDispatch(task, dispatchId)) return
 
     this.store.appendEvent(
       { type: 'worker.event', runId, taskId, dispatchId, nodeId, event },
@@ -437,8 +446,6 @@ export class TrussOrchestrator {
     }
 
     if (event.type === 'failed') {
-      this.activeHandles.delete(dispatchId)
-      this.store.finishDispatch(dispatchId, 'failed')
       this.handleDispatchFailure(
         runId,
         workspaceId,
@@ -459,6 +466,9 @@ export class TrussOrchestrator {
     retryable: boolean
   ): void {
     const task = this.store.getTask(runId, taskId)
+    if (!isActiveDispatch(task, dispatchId)) return
+    this.activeHandles.delete(dispatchId)
+    this.store.finishDispatch(dispatchId, 'failed')
     if (retryable && task.attempts <= task.maxRetries) {
       this.store.updateTask(runId, taskId, {
         status: 'ready',
