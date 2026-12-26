@@ -422,15 +422,25 @@ export class TrussStore {
     error: string | null = null
   ): TaskRecord | undefined {
     // An event listener can reenter scheduling before this pass reaches the task.
-    const row = this.db
-      .prepare(
-        `UPDATE tasks SET status = ?, error = ?, updated_at = ?
-         WHERE run_id = ? AND task_id = ? AND status = 'pending'
-           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-         RETURNING *`
+    const result = this.transaction(() => {
+      const row = this.db
+        .prepare(
+          `UPDATE tasks SET status = ?, error = ?, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'pending'
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           RETURNING *, (SELECT workspace_id FROM runs WHERE id = tasks.run_id) AS workspace_id`
+        )
+        .get(status, error, new Date().toISOString(), runId, taskId)
+      if (!row) return
+      const event = this.insertEvent(
+        { type: 'task.status', runId, taskId, status, ...(error !== null ? { error } : {}) },
+        { runId, workspaceId: String(row.workspace_id) }
       )
-      .get(status, error, new Date().toISOString(), runId, taskId)
-    return row && this.mapTask(row)
+      return { task: this.mapTask(row), event }
+    })
+    if (!result) return
+    this.publish(result.event)
+    return result.task
   }
 
   listTasksForRun(runId: string): TaskRecord[] {
@@ -683,9 +693,8 @@ export class TrussStore {
     prompt: string
   ): GateRecord | undefined {
     // A reentrant scheduler may already have gated or started this task.
-    this.db.exec('BEGIN')
-    try {
-      const { changes } = this.db
+    const result = this.transaction(() => {
+      const row = this.db
         .prepare(
           `UPDATE tasks SET status = 'awaiting_gate', updated_at = ?
            WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
@@ -693,16 +702,20 @@ export class TrussStore {
              AND NOT EXISTS (
                SELECT 1 FROM gates WHERE run_id = tasks.run_id AND task_id = tasks.task_id
                  AND phase = 'before' AND status IN ('open', 'approved')
-             )`
+             )
+           RETURNING (SELECT workspace_id FROM runs WHERE id = tasks.run_id) AS workspace_id`
         )
-        .run(new Date().toISOString(), runId, taskId, expectedAttempts)
-      const gate = changes ? this.createGate({ runId, taskId, phase: 'before', prompt }) : undefined
-      this.db.exec('COMMIT')
-      return gate
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+        .get(new Date().toISOString(), runId, taskId, expectedAttempts)
+      if (!row) return
+      const gate = this.createGate({ runId, taskId, phase: 'before', prompt })
+      const scope = { runId, workspaceId: String(row.workspace_id) }
+      const status = this.insertEvent({ type: 'task.status', runId, taskId, status: 'awaiting_gate' }, scope)
+      const opened = this.insertEvent({ type: 'gate.opened', gate }, scope)
+      return { gate, status, opened }
+    })
+    if (!result) return
+    this.publish(result.status, result.opened)
+    return result.gate
   }
 
   createGate(input: {

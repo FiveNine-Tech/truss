@@ -148,10 +148,6 @@ export class TrussOrchestrator {
         if (!updated) continue
         byId.set(taskId, updated)
         queue.push(updated)
-        this.store.appendEvent(
-          { type: 'task.status', runId, taskId, status: 'cancelled', error },
-          { runId, workspaceId: run.workspaceId }
-        )
       }
     }
   }
@@ -176,10 +172,6 @@ export class TrussOrchestrator {
       const updated = this.store.transitionPendingTask(runId, task.taskId, 'ready')
       if (!updated) continue
       byId.set(task.taskId, updated)
-      this.store.appendEvent(
-        { type: 'task.status', runId, taskId: task.taskId, status: 'ready' },
-        { runId, workspaceId: run.workspaceId }
-      )
     }
 
     // 2. Dispatch ready tasks (or open pre-execution gates).
@@ -192,16 +184,7 @@ export class TrussOrchestrator {
           typeof gateMeta.gateBefore === 'object' && gateMeta.gateBefore.prompt
             ? gateMeta.gateBefore.prompt
             : `Approve execution of task "${task.title ?? task.taskId}"`
-        const gate = this.store.openBeforeGate(runId, task.taskId, task.attempts, prompt)
-        if (!gate) continue
-        this.store.appendEvent(
-          { type: 'task.status', runId, taskId: task.taskId, status: 'awaiting_gate' },
-          { runId, workspaceId: run.workspaceId }
-        )
-        this.store.appendEvent(
-          { type: 'gate.opened', gate },
-          { runId, workspaceId: run.workspaceId }
-        )
+        this.store.openBeforeGate(runId, task.taskId, task.attempts, prompt)
         continue
       }
 
