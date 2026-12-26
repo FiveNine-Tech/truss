@@ -1,40 +1,51 @@
 # Working on Truss
 
-- Write all code comments and documentation in concise English.
-- Keep each PR focused on one change.
+Keep each PR focused on one change. Keep the core headless and workspaces
+independent of Git. See the [architecture guide](docs/architecture.md).
 
-Truss coordinates local and remote workers. Keep the core headless and
-domain-agnostic. Workspaces need no Git repository or editor. See the
-[architecture guide](docs/architecture.md) for the design.
+## Ripple Rule
 
-## Where to make changes
+Before changing a shared type, RPC, event or task transition, trace its effects.
 
-- **RPCs** — Start with the Zod schemas in `packages/protocol/src/rpc.ts`.
-  Update `createRpcHandlers` in `packages/runtime/src/runtime.ts` and the
-  public client in `packages/sdk/src/client.ts` as needed. Keep framing,
-  authentication and streaming over WebSocket and Unix sockets in `packages/transport`.
-- **Scheduling** — `packages/orchestrator` owns DAG validation, retries and
-  decision gates. Check `packages/orchestrator/src/store.ts` for SQLite
-  persistence and the event log when changing task transitions.
-- **Workers** — Implement domain logic in a `WorkerExecutor` and register it
-  through a `TrussPlugin` (see `packages/protocol/src/plugin.ts`).
-  `packages/runtime` routes work to local executors or connected peers.
-- **Entry points** — `apps/trussd` starts the runtime. `apps/truss-cli`
-  talks to it through the SDK.
+1. Search for the TypeScript symbol and the literal method or event name.
+   Follow imports and re-exports to callers, including plugins and examples.
+2. Trace who writes, validates, stores and reads the data. Check local and
+   remote execution, existing SQLite rows and replayed events where relevant.
+3. Update affected consumers in the same PR. Verify each changed behavior,
+   including cases the type checker cannot distinguish.
 
-Use `.js` extensions on relative imports in TypeScript (NodeNext ESM).
+For example, a change to `GateDecisionSchema` in `packages/protocol/src/primitives.ts`
+also affects callers of `gate.resolve`. Follow `client.gates.resolve` from the CLI
+through the SDK, transport validation and `createRpcHandlers` in the runtime.
+In `packages/orchestrator`, check the status map in `resolveGateRecord` and
+both phases in `resolveGate`. Rejecting either gate stores `rejected`, but
+the task becomes `cancelled` before execution and `failed` after execution.
 
-## Run and verify
+## Code Style
 
-Use Node.js 24+ and pnpm 10+ from the repository root. Run
-`pnpm install --frozen-lockfile` to set up the workspace. After source
-changes, run `pnpm build` before `pnpm typecheck`, tests or demos.
-Workspace packages export compiled files from `dist/`.
+- Search for existing logic first. Extend `validateTaskDag` for graph checks.
+  Put domain logic in a `WorkerExecutor` registered through a `TrussPlugin`.
+- Name modules for their responsibility, such as `dag.ts` or `federation.ts`.
+- Derive RPC types from `packages/protocol/src/rpc.ts`. Use `RpcParamsInput`
+  for callers and `RpcParamsOutput` for handlers. For `gate.resolve`, callers
+  can omit `resolvedBy` because the schema supplies `operator`. Validate
+  untrusted input with the schema instead of casting it.
+- Use `.js` extensions for relative imports in TypeScript (NodeNext ESM).
+- Comment only when the code leaves the reason unclear. Prefer one line
+  explaining why. For example, `launchTask` marks a task running before it
+  awaits dispatch so another scheduling pass cannot launch it twice.
+
+## Verification
+
+Use Node.js 24+ and pnpm 10+ at the repository root. Set up with
+`pnpm install --frozen-lockfile`. After source changes, run `pnpm build`
+before `pnpm typecheck` and the relevant checks below. These use files in `dist/`.
 
 - Run `node --test packages/runtime/dist/federation.test.js` for authentication,
-  DAG validation and federated execution. **`pnpm test` can exit zero even
-  when tests fail** because package scripts suppress stderr and use `|| true`.
-  Run other compiled test files directly with `node --test` as well.
-- Run `pnpm demo:federation` to exercise the SDK against two nodes in
-  `examples/mock-federation`. Expect a simulated retry followed by
-  `Run status: succeeded`.
+  DAG validation, retries and review revisions. Run compiled tests directly
+  because package scripts use `|| true` and `pnpm test` can mask failures.
+- Run `pnpm demo:federation` for the two-node SDK flow. Expect a simulated
+  retry and `Run status: succeeded`.
+- Exercise changed branches that these checks miss, such as gate rejection.
+  For a regression test, extend the closest existing case, assert the result
+  through real code and confirm it fails when the fix is reverted.
