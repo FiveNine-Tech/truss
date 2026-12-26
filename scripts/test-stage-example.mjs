@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { verifyExampleHostBootstrap } from './example-host-bootstrap.mjs'
+import { verifyArtifactAccessRegressions } from './example-artifact-access.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const libraries = ['protocol', 'transport', 'orchestrator', 'runtime', 'sdk']
@@ -476,6 +477,7 @@ async function main() {
   console.log('Compiling the strict TypeScript Stage client and trusted host')
   compileExample()
   await verifyExampleHostBootstrap({ dir, env, label: 'Stage' })
+  await verifyArtifactAccessRegressions({ dir, env, label: 'Stage', example: 'stage' })
   await regressionTests()
 
   const counts = new Map([
