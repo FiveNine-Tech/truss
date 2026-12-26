@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import test, { type TestContext } from 'node:test'
+import { TrussStore } from '@truss/orchestrator'
 import type { RpcParamsInput, RuntimeEventEnvelope, WorkerLaunchContext } from '@truss/protocol'
 import { TrussRpcClient } from '@truss/transport'
 import { TrussRuntime } from './index.js'
@@ -63,6 +64,54 @@ async function collect(stream: AsyncIterable<RuntimeEventEnvelope>) {
 }
 
 const sequences = (events: RuntimeEventEnvelope[]) => events.map(({ seq }) => seq)
+
+test('either unsubscribe removes a duplicate store listener', (t) => {
+  const store = new TrussStore(':memory:')
+  t.after(() => store.close())
+  const event = { type: 'peer.disconnected', nodeId: 'test' } as const
+  for (const index of [0, 1]) {
+    const calls: RuntimeEventEnvelope[] = []
+    function listener(envelope: RuntimeEventEnvelope) {
+      assert.equal(arguments.length, 1)
+      calls.push(envelope)
+    }
+    const remove = [store.onEvent(listener), store.onEvent(listener)]
+    const first = store.appendEvent(event)
+    remove[index]!()
+    store.appendEvent(event)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0], first)
+    assert.deepEqual(Object.keys(first).sort(), ['event', 'seq', 'ts'])
+  }
+})
+
+test('self-registration is idempotent within each event scope', (t) => {
+  const store = new TrussStore(':memory:')
+  t.after(() => store.close())
+  const calls: number[] = []
+  let filter: { workspaceId?: string } = {}
+  function listener(envelope: RuntimeEventEnvelope) {
+    assert.equal(arguments.length, 1)
+    calls.push(envelope.seq)
+    // Bound re-registration even if a new entry extends the active iteration.
+    if (calls.length < 8) store.onEvent(listener, { ...filter })
+  }
+  const remove = store.onEvent(listener)
+  store.appendEvent({ type: 'peer.disconnected', nodeId: 'test' })
+  assert.deepEqual(calls, [1])
+  remove()
+
+  const offA = store.onEvent(listener, { workspaceId: 'a' })
+  filter = { workspaceId: 'b' }
+  const offB = store.onEvent(listener, filter)
+  offA()
+  store.appendEvent({ type: 'run.created', runId: '1', workspaceId: 'a' })
+  const event = { type: 'run.created', runId: '2', workspaceId: 'b' } as const
+  store.appendEvent(event)
+  offB()
+  store.appendEvent(event)
+  assert.deepEqual(calls, [1, 3])
+})
 
 test('live workspace events match replay for a fast task', { timeout: 5000 }, async (t) => {
   const { client, workspace, start, finish, subscribe } = await fixture(t)

@@ -27,6 +27,7 @@ export interface InternalTaskMeta {
 }
 
 type EventScope = Pick<RpcParamsOutput<'events.subscribe'>, 'runId' | 'workspaceId'>
+type EventListener = (envelope: RuntimeEventEnvelope) => void
 
 interface StoredEvent {
   envelope: RuntimeEventEnvelope
@@ -36,7 +37,7 @@ interface StoredEvent {
 
 export class TrussStore {
   private readonly db: DatabaseSync
-  private readonly eventListeners = new Set<(event: StoredEvent) => void>()
+  private readonly eventListeners = new Set<EventScope & { listener: EventListener }>()
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath)
@@ -51,21 +52,26 @@ export class TrussStore {
     this.db.close()
   }
 
-  onEvent(listener: (envelope: RuntimeEventEnvelope) => void, filter: EventScope = {}): () => void {
+  onEvent(listener: EventListener, filter: EventScope = {}): () => void {
     const { runId, workspaceId } = filter
-    const notify = (stored: StoredEvent) => {
-      if (runId !== undefined && runId !== stored.runId) return
-      if (workspaceId !== undefined && workspaceId !== stored.workspaceId) return
-      listener(stored.envelope)
+    for (const entry of this.eventListeners) {
+      if (entry.listener === listener && entry.runId === runId && entry.workspaceId === workspaceId) {
+        return () => this.eventListeners.delete(entry)
+      }
     }
-    this.eventListeners.add(notify)
-    return () => this.eventListeners.delete(notify)
+    const entry = { listener, runId, workspaceId }
+    this.eventListeners.add(entry)
+    return () => this.eventListeners.delete(entry)
   }
 
   appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
     if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
     const stored = this.insertEvent(event, scope)
-    for (const listener of this.eventListeners) listener(stored)
+    for (const { listener, runId, workspaceId } of this.eventListeners) {
+      if (runId !== undefined && runId !== stored.runId) continue
+      if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
+      listener(stored.envelope)
+    }
     return stored.envelope
   }
 
