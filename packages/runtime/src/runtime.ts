@@ -1,4 +1,3 @@
-import { once } from 'node:events'
 import { join } from 'node:path'
 import {
   RPC_PROTOCOL_VERSION,
@@ -170,30 +169,42 @@ export class TrussRuntime {
       'events.subscribe': async (params, emit, ctx) => {
         if (ctx.signal.aborted) return
         let lastSentSeq = params.afterSeq ?? 0
-        const send = (envelope: RuntimeEventEnvelope) => {
-          if (envelope.seq <= lastSentSeq || ctx.signal.aborted) return
-          lastSentSeq = envelope.seq
-          emit(envelope)
-        }
-
         let replay = params.afterSeq === undefined ? undefined : this.store.listEvents(params)
-        const unsubscribe = this.store.onEvent((envelope) => {
-          // A synchronous emit can produce new events before the snapshot is exhausted.
-          if (replay) replay.push(envelope)
-          else send(envelope)
-        }, params)
-        try {
+        await new Promise<void>((resolve, reject) => {
+          const unsubscribe = this.store.onEvent((envelope) => {
+            // A synchronous emit can produce new events before the snapshot is exhausted.
+            if (replay) replay.push(envelope)
+            else send(envelope)
+          }, params)
+          const abort = () => {
+            unsubscribe()
+            resolve()
+          }
+          ctx.signal.addEventListener('abort', abort, { once: true })
+
+          function send(envelope: RuntimeEventEnvelope): boolean {
+            if (ctx.signal.aborted) return false
+            if (envelope.seq <= lastSentSeq) return true
+            lastSentSeq = envelope.seq
+            try {
+              emit(envelope)
+              return true
+            } catch (error) {
+              // Detach before the store drains writes queued by this emit.
+              unsubscribe()
+              ctx.signal.removeEventListener('abort', abort)
+              reject(error)
+              return false
+            }
+          }
+
           if (replay) {
             for (const past of replay) {
-              if (ctx.signal.aborted) return
-              send(past)
+              if (!send(past)) break
             }
             replay = undefined
           }
-          if (!ctx.signal.aborted) await once(ctx.signal, 'abort')
-        } finally {
-          unsubscribe()
-        }
+        })
       },
 
       'federation.dispatch': async (params, emit, ctx) => {

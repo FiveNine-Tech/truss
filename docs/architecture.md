@@ -45,7 +45,7 @@ All RPC calls are validated against `@truss/protocol` Zod schemas and return typ
 - `gate.list` / `gate.resolve` — Inspect pending human decision gates and submit `approve` / `reject` / `revise`.
 - `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
 - `mailbox.send` / `mailbox.list` — Send and read structured inter-agent messages within a run.
-- `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`).
+- `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`). A failed send ends only that subscription. Reconnect with the last received sequence to replay missed events.
 - `federation.dispatch` (Internal peer-to-peer streaming RPC) — Executes a task on a remote `trussd` peer and streams `WorkerEvent`s back to the coordinator node.
 
 ### 3.2 Extension SPI (`TrussPlugin` & `WorkerExecutor`)
