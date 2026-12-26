@@ -7,15 +7,23 @@ tested commit combinations. Architecture details remain in
 ## Safety rules
 
 - Never run upgrade drills or tests against production data, real user profiles,
-  real credentials, or paid services. Use an isolated copy of the data directory
-  and synthetic credentials on loopback.
+  real credentials, or paid services. Use only isolated synthetic samples,
+  synthetic credentials, and self-created temporary directories on loopback.
+- Approve gates, send input, cancel, submit or trigger tasks **only** on
+  synthetic sample data with no external effects (for example mock workers and
+  throwaway files). Never perform those actions on a copy of real data: they can
+  start real work or cause external side effects. Real-backup verification is
+  limited to startup/migration and read-only inspection on a disposable copy.
 - Stop the daemon and wait for a clean exit before copying or restoring its data
   directory. Only one runtime may own a local data directory at a time; leave
   `runtime-lock.sqlite` in place while the directory is in use.
 - Back up the whole stopped data directory, including `identity.json`,
   `truss.sqlite` and any `-wal`/`-shm` sidecars and token handoff files. Do not
-  copy a live SQLite file by itself. Inspect or test a backup on a copy, because
-  opening a WAL-mode database can create sidecar files.
+  copy a live SQLite file by itself. After stopping the old daemon, keep the
+  original backup untouched. Every backup destination and every verification,
+  upgrade or restore target must be a brand-new path under a fresh private
+  directory; never reuse an existing directory or inspect the only backup
+  directly (opening a WAL-mode database can create sidecar files).
 - Never blindly resubmit interrupted or failed work. Startup never retries work,
   and a remote worker may still have run or finished without reporting back.
   Check external effects first, then redo only incomplete work.
@@ -24,87 +32,144 @@ tested commit combinations. Architecture details remain in
 - Never print, commit or paste generated or explicit tokens into logs or
   documentation. Use synthetic throwaway tokens for drills.
 
-## Upgrade path from schema version 1
+## Pure schema version 1 to version 2 upgrade
 
 Schema version 1 is used by `0.1.0` commits before `run.submit`, for example
 `5c15116`. Current `b0b3e34` migrates compatible version 1 (and unversioned
-0.1.0) stores to version 2, which adds `run_submissions`. A version 1 binary
+0.1.0) stores to version 2, which adds `run_submissions`. This migration
+preserves stored runs, tasks, gates, artifacts, events and target fields; it
+does not convert or introduce object-target selectors. A version 1 binary
 refuses a version 2 store before changing journal mode.
 
 Recommended order:
 
-1. Finish or cancel object-target runs. Check for other active runs and record
-   node identity and current schema version (`PRAGMA user_version`).
-2. Stop the old daemon cleanly and back up the complete data directory. Keep the
-   old build and backup available for rollback.
-3. Start the new daemon on an isolated copy of the backup with a synthetic token
-   and verify old runs, tasks, gates, artifacts and events. Startup migrates the
-   copy to schema version 2. Approve or reject an open gate on the copy and
-   replay a synthetic `run.submit` key to confirm the new table works.
-4. For exact node targeting (`target.node: { id }`), upgrade the coordinator and
-   every SDK or application that reads task records **before** writing object
-   targets. Old servers reject the object with `INVALID_PARAMS`; older readers
-   declare it as a string and fail validation or string operations.
-5. Upgrade clients before calling `run.submit`; older servers return
+1. Record node identity and current schema version (`PRAGMA user_version`).
+2. Stop the old daemon cleanly. Create a new backup destination and back up the
+   complete data directory there; keep the original backup untouched and keep
+   the old build available.
+3. Create a new verification target path and copy the backup there. Start the
+   new daemon on that copy with a synthetic token. Startup migrates the copy to
+   schema version 2. On synthetic samples only, after both the daemon and the
+   synthetic client use the new SDK/binary, approve or reject an open gate and
+   replay a synthetic `run.submit` key to confirm the new table works. The first
+   replay must use the new SDK; if `run.submit` returns `METHOD_NOT_FOUND`, stop
+   and upgrade the daemon or SDK rather than falling back to keyless
+   `run.create`. On a copy of real data, do not approve gates, send input,
+   cancel or trigger tasks, or configure workers that could act externally;
+   inspect the migrated state read-only instead.
+4. Upgrade clients before calling `run.submit`; older servers return
    `METHOD_NOT_FOUND`. Keyless `run.create` remains available but is not
    idempotent.
-6. Apply the same sequence to the real data directory only under an approved
-   maintenance window after the isolated drill passes.
+5. Apply the same sequence to the real data directory only under an approved
+   maintenance window after the isolated synthetic drill passes.
+
+### Schema upgrade versus object-target downgrade
+
+Three separate commit boundaries matter; package version `0.1.0` does not
+distinguish them:
+
+- **#28 (`34e7d69`)** added the exact object selector `{ id }`.
+- **#34 (`3fb12b8`)** added `run.submit` and SQLite schema v2.
+- **#36 (`b0b3e34`)** added generated `tokenFile` handoff and credential-safe startup/logs.
+
+`5c15116` includes #28, so it accepts exact object selectors, but it has neither
+#34 keyed submission nor #36 safe bootstrap: readiness stdout includes the
+plaintext token and no `tokenFile` exists. `9a51a8f` predates all three, so it
+has string-only selectors, no `run.submit` and the same legacy plaintext-token
+readiness. Protect and redact raw legacy startup output; keep only redacted
+records.
+
+Upgrade rules:
+
+- **Pure v1 to v2 schema upgrade:** current `b0b3e34` can open compatible v1
+  data, migrate it to v2, and continue dispatching stored object targets. You do
+  not need to finish or cancel object-target runs merely to migrate the schema.
+  An older binary that supports only schema v1 still refuses the migrated v2
+  store.
+- **Writing or reading object targets:** before writing new object targets,
+  upgrade the coordinator and every SDK or application that reads task records.
+  Old servers reject new object-target submissions with `INVALID_PARAMS` rather
+  than auto-dispatching; older SDK declarations treat `target.node` as a string
+  and can fail validation or throw string-operation errors when reading objects.
+- **Keyed submission:** `run.submit` requires both the SDK and daemon to support
+  #34. Old SDKs have no method and old daemons return `METHOD_NOT_FOUND`; never
+  auto-fallback to keyless `run.create`.
+- **Downgrading:** before downgrading to a coordinator that predates #28, let
+  runs with object targets finish or cancel; that coordinator cannot dispatch
+  already stored `{ id }` tasks even when the worker is connected, and
+  downgrading does not convert stored object targets. Legacy string selectors
+  can resolve as aliases instead of exact IDs. Check external effects first,
+  redo only incomplete work, and never resubmit completed work. Independently,
+  downgrading from schema v2 to any schema v1 binary requires stopping the
+  daemon and restoring a pre-upgrade version 1 backup. Downgrading to `5c15116`
+  (schema v1, with #28 object-selector support but no #34/#36) still needs that
+  v1 backup, while downgrading to `9a51a8f` or earlier additionally needs the
+  object-target precautions above.
 
 ### Isolated drill results (2026-12-26 UTC)
 
-Performed with fresh exported commits, isolated directories, loopback and synthetic
-tokens:
+Performed only with fresh exported commits, self-created temporary paths,
+loopback, synthetic tokens, synthetic sample data and mock workers:
 
-- Seeded a `5c15116` daemon (schema version 1) with a completed run and a run with
-  an open pre-execution gate plus pending downstream task. Clean stop left
-  `identity.json`, `runtime-lock.sqlite` and `truss.sqlite`; the database had
-  `user_version = 1`, no `run_submissions` table, 2 workspaces, 2 runs, 3 tasks,
-  1 gate and 15 events.
-- Copied the stopped directory as the backup (`cp -a`), then copied it for the
-  upgrade. Started the `b0b3e34` daemon on the copy: startup migrated to
+- Seeded a `5c15116` daemon (schema version 1) with a synthetic completed run and
+  a synthetic run with an open pre-execution gate plus pending downstream task.
+  Clean stop left `identity.json`, `runtime-lock.sqlite` and `truss.sqlite`; the
+  database had `user_version = 1`, no `run_submissions` table, 2 workspaces,
+  2 runs, 3 tasks, 1 gate and 15 events.
+- Copied the stopped directory into a brand-new backup path (`cp -a`) and kept
+  that original backup untouched. Copied the backup into a separate brand-new
+  upgrade target and started the `b0b3e34` daemon there: startup migrated to
   `user_version = 2`, added `run_submissions`, preserved the open gate and
-  pending downstream task, allowed approval to succeed the gated run, preserved
-  the old completed run, and persisted a new `run.submit` replay with one row.
-- Started the old `5c15116` daemon on a copy of the upgraded directory: it exited
-  1 with a schema version 2 newer-than-supported diagnostic, produced no
+  pending downstream task, allowed synthetic gate approval to succeed the gated
+  run, preserved the synthetic completed run, and persisted a synthetic
+  `run.submit` replay with one row.
+- Started the old `5c15116` daemon on a fresh copy of the upgraded directory: it
+  exited 1 with a schema version 2 newer-than-supported diagnostic, produced no
   readiness JSON, left `user_version = 2`, and left the SQLite bytes unchanged.
-- Restored a fresh copy from the version 1 backup: `user_version = 1`, no
-  `run_submissions`; the old daemon read the open gate, pending downstream task
-  and completed run. Starting the current daemon on that restored copy migrated
-  again to version 2 and the gate resolved successfully.
-- Hard-kill recovery drill: started a slow mock task with `run.submit` and an
-  open gate on a current daemon, then sent `SIGKILL`. After restart with the same
-  explicit token, the interrupted task was `failed`, attempts stayed `1`, error
-  was `Runtime interrupted while task was running`, and the open gate remained
-  actionable and succeeded after approval. Replaying the same key, token and
-  parameters returned the same failed run with attempts `1` and run count `1`;
-  no retry was launched.
+- Restored into another brand-new path from the untouched version 1 backup:
+  `user_version = 1`, no `run_submissions`; the old daemon read the synthetic
+  open gate, pending downstream task and completed run. Starting the current
+  daemon on that restored copy migrated again to version 2 and the synthetic
+  gate resolved successfully. A content and permission check confirmed the
+  original backup directory stayed unchanged throughout.
+- Hard-kill recovery drill: started a synthetic slow mock task with `run.submit`
+  and a synthetic open gate on a current daemon, then sent `SIGKILL`. After
+  restart with the same explicit token, the interrupted task was `failed`,
+  attempts stayed `1`, error was `Runtime interrupted while task was running`,
+  and the open gate remained actionable and succeeded after synthetic approval.
+  Replaying the same key, token and parameters returned the same failed run with
+  attempts `1` and run count `1`; no retry was launched.
 
 ## Backup and restore procedure
 
-Use placeholder paths and a synthetic token; the commands below were exercised
-only on isolated temporary directories.
+Use placeholder paths and a synthetic token; these commands apply only to
+isolated copies, never production data. Create fresh private destinations and
+keep the original backup untouched.
 
 ```sh
-# Stop the daemon cleanly first and wait for exit. Then copy the whole directory.
-cp -a /path/to/isolated-data /path/to/isolated-backup
+# Stop the daemon cleanly and wait for exit 0 before copying the whole directory.
+umask 077
+BACKUP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-backup.XXXXXX")"
+cp -a -- /path/to/stopped-synthetic-data "$BACKUP_ROOT/data"
 
-# Verify the backup on a disposable copy, never modify the only backup.
-cp -a /path/to/isolated-backup /path/to/isolated-verify
+# Keep $BACKUP_ROOT/data untouched. Verify only on a fresh target copy.
+VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-verify.XXXXXX")"
+cp -a -- "$BACKUP_ROOT/data" "$VERIFY_ROOT/data"
 ```
 
 Restore:
 
 1. Stop the current daemon cleanly and confirm it exited 0.
-2. Preserve the current directory separately if you need it.
-3. Replace the data directory with the backup copy, keeping owner-only
-   permissions and the complete file set (including token marker/handoff files
-   when the backup used generated tokens).
+2. Preserve the current directory separately in a new path if needed.
+3. Restore from the untouched backup into a brand-new target path, keeping
+   owner-only permissions and the complete file set (including token
+   marker/handoff files when the backup used generated tokens). Never restore
+   over an existing directory.
 4. Start the matching binary: a version 1 backup can be opened by the old binary
    or migrated by the current binary; a version 2 backup requires the current
    binary. Verify node ID/fingerprint, runs, tasks, gates, artifacts and event
-   cursors on a copy first.
+   cursors on a fresh copy first. Approve or trigger work only on synthetic
+   samples, never on a copy of real data.
 5. Generated tokens rotate on startup, so clients must read the current
    `tokenFile`; the previous token is rejected. Explicit tokens are not
    persisted in the data directory and must come from your protected secret
@@ -141,7 +206,7 @@ Operational rules:
 
 | Symptom | Meaning and action |
 | :--- | :--- |
-| `METHOD_NOT_FOUND` for `run.submit` | Daemon predates idempotent submission. Upgrade the daemon, or use keyless `run.create` only where duplicate creation is acceptable. |
+| `METHOD_NOT_FOUND` for `run.submit` | Daemon predates #34 idempotent submission (or SDK/daemon support is mismatched). Upgrade both sides; do not automatically fall back to keyless `run.create` when idempotency is required. |
 | `INVALID_PARAMS` for `target.node` object | Daemon predates exact object selectors. Upgrade the daemon; old readers also need upgrading before reading `{ id }` records. |
 | `Requested peer node not connected` on exact target | The object selector pins an exact ID and intentionally does not fall back to names, `local`, or automatic placement. |
 | `PEER_UNAVAILABLE` with incompatible protocol version | RPC protocol must be version 1; application versions may differ. Upgrade the mismatched client or daemon. |

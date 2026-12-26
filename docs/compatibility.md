@@ -14,7 +14,10 @@ package version, to identify behavior.
   access blocked, no workspace links and no prebuilt node modules. npm used the
   registry only for third-party dependencies.
 - Synthetic loopback credentials only. No production data, real user configs,
-  real credentials, paid services or GPUs were used.
+  real credentials, paid services or GPUs were used. Legacy daemon readiness
+  stdout (which contains the plaintext token) was captured only inside the
+  isolated harness; only redacted results were retained, displayed or written
+  to documentation.
 - CI runs Ubuntu 24.04 with Node.js `24.24.0` and pnpm `10.34.10` in the
   `verify`, `installed-packages`, `stage-example` and `beam-example` jobs.
 - Not tested: macOS, Windows, non-x64 platforms, multiple physical hosts,
@@ -36,22 +39,27 @@ package version, to identify behavior.
 
 | Commit | Position | Package version | Protocol | SQLite schema | Relevant behavior |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `b0b3e34` | current main (after #34 and #36) | `0.1.0` | 1 | 2 | `run.submit` with caller-scoped keys, exact `{ id }` node selector, RPC reply validation, generated `tokenFile` bootstrap and credential-safe readiness/logs, restart recovery |
-| `5c15116` | previous main (before #34 and #36) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; no `run.submit`; readiness prints a `token` field and writes no `tokenFile` |
-| `9a51a8f` | older main (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations, no `run.submit`, no exact object selector; readiness prints a `token` field |
+| `b0b3e34` | current main (includes #28, #34 and #36) | `0.1.0` | 1 | 2 | Exact `{ id }` selector (#28), `run.submit` with caller-scoped keys (#34), RPC reply validation, generated `tokenFile` bootstrap and credential-safe readiness/logs (#36), restart recovery |
+| `5c15116` | previous main (before #34 and #36; includes #28) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; **no `run.submit`** (#34); **no `tokenFile` or redacted bootstrap** (#36): readiness stdout prints the plaintext `token` |
+| `9a51a8f` | older main (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations (no #28 exact object selector); **no `run.submit`** (#34); readiness stdout prints the plaintext `token` and writes no `tokenFile` (#36 absent) |
 
 ## Tested SDK and daemon combinations
 
-All rows used loopback and synthetic tokens. Each check also confirmed that
-tokens did not appear in command output, logs, or readiness JSON.
+All rows used loopback and synthetic tokens. The no-token readiness/log
+guarantee applies **only to the verified current `b0b3e34` daemon**: it writes
+an owner-only `tokenFile`, omits the token from readiness and errors, and was
+checked with both daemon and CLI/SDK output. `5c15116` and `9a51a8f` print the
+plaintext token in readiness stdout and have no `tokenFile`; protect that raw
+output, redirect it to a private file or redact it immediately, and retain only
+redacted records. Never display, report or commit raw legacy readiness output.
 
 | SDK | Daemon | Result |
 | :--- | :--- | :--- |
 | `b0b3e34` | `b0b3e34` | `node.info` returned protocol 1. Basic run succeeded with attempts 1. Exact `{ node: { id } }` succeeded on the requested node. Unknown exact ID failed with `Requested peer node not connected: node_00000000-000` and never fell back (attempts 1). Bad token returned `UNAUTHORIZED`. Protocol-2 stub was rejected before mutation with `PEER_UNAVAILABLE` and zero writes. |
-| `b0b3e34` | `5c15116` | Basic run and exact `{ id }` succeeded. `run.submit` returned `METHOD_NOT_FOUND` (`Unknown RPC method: run.submit`), so callers must use keyless `run.create` or upgrade the daemon. Old readiness exposed a `token` field and no `tokenFile`. |
-| `b0b3e34` | `9a51a8f` | Basic run succeeded. `run.submit` returned `METHOD_NOT_FOUND`. A task with object selector was rejected with `INVALID_PARAMS` during validation instead of being auto-dispatched. |
-| `5c15116` | `b0b3e34` | Basic run and exact `{ id }` creation succeeded. The older SDK has no `client.runs.submit` method. |
-| `9a51a8f` | `b0b3e34` | Basic run succeeded. The older SDK has no `client.runs.submit` method and strict TypeScript rejects the object selector. Reading a run stored with `{ id }` returned an object where the old declaration says `string`; calling `.startsWith()` threw `TypeError: node.startsWith is not a function`. Upgrade readers before using `{ id }`. |
+| `b0b3e34` | `5c15116` | Basic run and exact `{ id }` (#28) succeeded. `run.submit` (#34) returned `METHOD_NOT_FOUND` (`Unknown RPC method: run.submit`); keyed submission requires support in both SDK and daemon, and callers must not automatically fall back to keyless `run.create`. Legacy readiness stdout exposed a plaintext `token` and no `tokenFile` (#36 absent); protect/redact it. |
+| `b0b3e34` | `9a51a8f` | Basic run succeeded. `run.submit` returned `METHOD_NOT_FOUND` (#34 absent). A task with object selector was rejected with `INVALID_PARAMS` (#28 absent) instead of being auto-dispatched. Legacy readiness stdout exposed a plaintext `token` and no `tokenFile` (#36 absent); protect/redact it. |
+| `5c15116` | `b0b3e34` | Basic run and exact `{ id }` creation succeeded (#28 present). The older SDK has no `client.runs.submit` method (#34 absent from SDK); keyed submission requires both sides to support it. |
+| `9a51a8f` | `b0b3e34` | Basic run succeeded. The older SDK has no `client.runs.submit` method (#34 absent) and strict TypeScript rejects the object selector (#28 absent). Reading a run stored with `{ id }` returned an object where the old declaration says `string`; calling `.startsWith()` threw `TypeError: node.startsWith is not a function`. Upgrade all readers before writing `{ id }`. |
 | `9a51a8f` | `9a51a8f` | Basic run succeeded; newer submission and exact-target features are absent. |
 
 An RPC `protocolVersion` other than 1 is rejected by both current and tested
@@ -72,26 +80,34 @@ Observed behavior on `b0b3e34`:
 | Explicit stable token across daemon restart | Replay returned the same run ID, run count 1, attempts 1. No `tokenFile` was written. |
 | Old daemon before `run.submit` | `METHOD_NOT_FOUND`; the request was rejected rather than silently creating a keyless run. |
 
-The standard daemon configures one token. Callers sharing it share replay and
-conflict scope; rotating the generated token creates a new scope. Keep an
-explicit token stable only from a protected source if cross-restart deduplication
-is required, and never use a replay key as permission to retry uncertain external
-work.
+Keyed submission requires both an SDK that exposes `runs.submit` and a daemon
+that implements it. Old SDKs have no method and old daemons return
+`METHOD_NOT_FOUND`; do not silently fall back to keyless `run.create` when
+idempotency is required. The standard daemon configures one token. Callers
+sharing it share replay and conflict scope; rotating the generated token creates
+a new scope. Keep an explicit token stable only from a protected source if
+cross-restart deduplication is required, and never use a replay key as
+permission to retry uncertain external work.
 
 ## Upgrade and storage compatibility
 
-- Current `b0b3e34` accepts empty stores, the 0.1.0 unversioned fixture and
-  schema version 1 stores, and migrates them atomically to schema version 2
-  (adding `run_submissions`).
-- A schema version 1 binary rejects a version 2 store before changing journal
-  mode. Observed with `5c15116`: exit code 1, diagnostic that schema version 2 is
-  newer than supported version 1, SQLite bytes unchanged, no readiness output.
-- Schema version 1 data preserved runs, tasks, events and an open gate through
-  upgrade; restoring the pre-upgrade copy reopened under the old daemon and then
-  migrated again under the current daemon. See [upgrade.md](upgrade.md).
-- Before using exact `{ id }` targets, upgrade the coordinator and every SDK or
-  application that reads task records. Before downgrading, finish or cancel
-  object-target runs; old coordinators cannot dispatch stored object targets.
+- **Schema v1 to v2 only:** current `b0b3e34` accepts empty stores, the 0.1.0
+  unversioned fixture and schema version 1 stores, and migrates them atomically
+  to schema version 2 (adding `run_submissions`). Stored `target` fields are not
+  converted. A schema version 1 binary rejects a version 2 store before changing
+  journal mode; observed with `5c15116` as exit code 1, schema-newer diagnostic,
+  unchanged SQLite bytes and no readiness output. A synthetic v1 sample with an
+  open gate preserved runs, tasks and events; restore and re-migration also
+  passed. See [upgrade.md](upgrade.md).
+- **Object selector is separate from schema:** `{ id }` arrived in commit
+  `34e7d69` (#28), before schema v2. Current `b0b3e34` can dispatch stored object
+  targets after a pure v1 to v2 migration. Before writing new `{ id }` targets,
+  upgrade the coordinator and every SDK or application that reads task records;
+  old servers return `INVALID_PARAMS`, and old readers treat the field as a
+  string. Before downgrading to a coordinator predating `{ id }`, let
+  object-target runs finish or cancel because it cannot dispatch stored objects
+  and downgrade does not convert them. Downgrading from schema v2 also requires
+  restoring a pre-upgrade v1 backup.
 
 ## Sanitized verification evidence
 
@@ -107,4 +123,4 @@ Run from fresh exported source with isolated `HOME`, `TMPDIR` and caches:
 | `./scripts/test-installed.mjs` | Exit 0; seven local archives installed externally, daemon/CLI/SDK identity matched, tokenFile and token-redaction checks passed, mock tasks and replay passed. |
 | `./scripts/test-stage-example.mjs` | Exit 0; 20/20 happy paths (max 607 ms), rejection/cancellation/malformed CSV exported nothing. |
 | `./scripts/test-beam-example.mjs` | Exit 0; 20/20 happy paths (max 656 ms), exact safe-integer limit exported once, invalid cases exported nothing. |
-| Standalone daemon + CLI quick start | Exit 0; readiness had no `token` field and reported `tokenFile`; data directory mode `700`, token mode `600`; CLI node ID matched; daemon/CLI output contained no token; SIGTERM exited 0; cleanup removed `.truss`. |
+| Standalone daemon + CLI quick start | Exit 0; used a newly created private temp directory and ephemeral loopback port; preset `TRUSS_TOKEN` was ignored by the daemon; readiness had no `token` field and reported `tokenFile`; data directory mode `700`, token mode `600`; CLI node ID matched; daemon/CLI output contained no token; SIGTERM exited 0; cleanup removed only the temp directory; an existing `.truss` sentinel kept its content and permissions. |

@@ -144,32 +144,57 @@ workloads.
 
 ### Run a standalone node and query it with the CLI
 
-After the build above, start a disposable loopback node in Terminal 1:
+After the build above, Terminal 1 creates a new private directory for this
+example and starts a loopback node on an ephemeral port:
 
 ```bash
-# Omitting --token writes a generated token to .truss/node/token (mode 0600);
-# readiness reports tokenFile, never the token value.
-node apps/trussd/dist/index.js --name local-node --port 7420 --data-dir .truss/node --mock-workers
+umask 077
+DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX")"
+printf 'Demo directory: %s\n' "$DEMO_DIR"
+env -u TRUSS_TOKEN node apps/trussd/dist/index.js \
+  --name local-node --host 127.0.0.1 --port 0 \
+  --data-dir "$DEMO_DIR/node" --mock-workers > "$DEMO_DIR/ready.json"
 ```
 
-Query node identity from Terminal 2 with the generated token:
+`env -u TRUSS_TOKEN` ignores any preset token so this example uses a newly
+generated token stored in `$DEMO_DIR/node/token`; `--port 0` selects a free
+loopback port instead of using or probing another service. Readiness (URL and
+`tokenFile`, never the token value) is written to `$DEMO_DIR/ready.json`.
+Terminal 1 prints only the directory path.
+
+In Terminal 2, from the repository root, set `DEMO_DIR` to the exact path
+printed by Terminal 1. The terminals share only that path; these commands read
+the URL and token file from it without printing the token:
 
 ```bash
-TRUSS_TOKEN="$(cat .truss/node/token)" node apps/truss-cli/dist/index.js node info --url ws://127.0.0.1:7420
+DEMO_DIR="/path/printed/by/terminal-1"
+READY="$DEMO_DIR/ready.json"
+until WS_URL="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).wsUrl' "$READY" 2>/dev/null)" && [ -n "$WS_URL" ]; do sleep 0.1; done
+TOKEN_FILE="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).tokenFile' "$READY")"
+TRUSS_TOKEN="$(cat "$TOKEN_FILE")" node apps/truss-cli/dist/index.js node info --url "$WS_URL"
 ```
 
-Stop Terminal 1 with Ctrl-C (or SIGTERM) and wait for exit 0, then remove the
-disposable data directory:
+The CLI command overrides any ambient `TRUSS_TOKEN` only for that process, and
+`--url` overrides any ambient `TRUSS_URL`, so it cannot query another service.
+
+Stop Terminal 1 with Ctrl-C (or SIGTERM) and wait for exit 0. Then remove only
+the unique `DEMO_DIR` created above; never delete `.truss` or any existing
+directory:
 
 ```bash
-rm -rf .truss
+case "$DEMO_DIR" in
+  "${TMPDIR:-/tmp}"/truss-quickstart.*) rm -rf -- "$DEMO_DIR" ;;
+  *) echo "Refusing to remove unexpected path: $DEMO_DIR" ;;
+esac
 ```
 
-If port 7420 is busy, choose another port and match `--url`. Pass your own token
-with `--token` or `TRUSS_TOKEN` to avoid a handoff file; explicit tokens are not
-persisted, and `TRUSS_TOKEN` avoids exposing the value in process listings.
-Generated tokens rotate on restart and old tokens are rejected; token-path
-collisions or links are refused. Keep the data directory for restarts and use a
+The example intentionally unsets any preset `TRUSS_TOKEN` on the daemon command
+so a stale or foreign value cannot replace the generated handoff token. To use
+an explicit token instead, omit `env -u TRUSS_TOKEN` from Terminal 1 and provide
+it through protected environment/config (`TRUSS_TOKEN` preferred over
+command-line `--token`); explicit tokens are not persisted as a handoff file.
+Generated tokens rotate on restart and previous tokens are rejected; token-path
+collisions or links are refused. Keep a data directory for restarts and use a
 fresh directory for disposable tests. See
 [compatibility and support matrix](docs/compatibility.md) and
 [upgrade, backup, and recovery](docs/upgrade.md).
