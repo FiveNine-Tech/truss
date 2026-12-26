@@ -9,6 +9,7 @@ import type {
   GateRecord,
   GateStatus,
   MailMessage,
+  RpcParamsOutput,
   RunRecord,
   RunStatus,
   RuntimeEventEnvelope,
@@ -25,9 +26,17 @@ export interface InternalTaskMeta {
   gateAfter?: boolean | { prompt?: string }
 }
 
+type EventScope = Pick<RpcParamsOutput<'events.subscribe'>, 'runId' | 'workspaceId'>
+
+interface StoredEvent {
+  envelope: RuntimeEventEnvelope
+  runId: string | null
+  workspaceId: string | null
+}
+
 export class TrussStore {
   private readonly db: DatabaseSync
-  private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
+  private readonly eventListeners = new Set<(event: StoredEvent) => void>()
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath)
@@ -42,15 +51,25 @@ export class TrussStore {
     this.db.close()
   }
 
-  onEvent(listener: (envelope: RuntimeEventEnvelope) => void): () => void {
-    this.eventListeners.add(listener)
-    return () => this.eventListeners.delete(listener)
+  onEvent(listener: (envelope: RuntimeEventEnvelope) => void, filter: EventScope = {}): () => void {
+    const { runId, workspaceId } = filter
+    const notify = (stored: StoredEvent) => {
+      if (runId !== undefined && runId !== stored.runId) return
+      if (workspaceId !== undefined && workspaceId !== stored.workspaceId) return
+      listener(stored.envelope)
+    }
+    this.eventListeners.add(notify)
+    return () => this.eventListeners.delete(notify)
   }
 
-  appendEvent(
-    event: RuntimeEventPayload,
-    scope?: { runId?: string; workspaceId?: string }
-  ): RuntimeEventEnvelope {
+  appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
+    if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
+    const stored = this.insertEvent(event, scope)
+    for (const listener of this.eventListeners) listener(stored)
+    return stored.envelope
+  }
+
+  private insertEvent(event: RuntimeEventPayload, scope?: EventScope): StoredEvent {
     const ts = Date.now()
     const runId = scope?.runId ?? ('runId' in event ? event.runId : 'gate' in event ? event.gate.runId : 'artifact' in event ? event.artifact.runId : 'message' in event ? event.message.runId : null)
     const workspaceId =
@@ -65,15 +84,12 @@ export class TrussStore {
       `INSERT INTO events (ts, run_id, workspace_id, payload_json) VALUES (?, ?, ?, ?)`
     )
     const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
-    const envelope: RuntimeEventEnvelope = {
-      seq: Number(res.lastInsertRowid),
-      ts,
-      event
+    if (!res.changes) throw new Error(`Cannot record ${event.type}`)
+    return {
+      envelope: { seq: Number(res.lastInsertRowid), ts, event },
+      runId,
+      workspaceId
     }
-    for (const listener of this.eventListeners) {
-      listener(envelope)
-    }
-    return envelope
   }
 
   listEvents(filter: {
