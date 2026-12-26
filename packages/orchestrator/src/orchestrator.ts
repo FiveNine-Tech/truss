@@ -75,33 +75,19 @@ export class TrussOrchestrator {
   }
 
   async cancelRun(runId: string, reason = 'Cancelled by operator'): Promise<RunRecord> {
-    const run = this.store.getRun(runId)
-    if (run.status !== 'running') return run
-
     const handles: WorkerHandle[] = []
-    let settled = true
-    for (const task of run.tasks) {
-      const dispatchId = task.currentDispatchId
-      if (dispatchId && isActiveDispatch(task, dispatchId)) {
-        const handle = this.activeHandles.get(dispatchId)
-        if (!this.settle(run.workspaceId, {
-          runId, taskId: task.taskId, dispatchId, status: 'cancelled', error: reason
-        })) {
-          settled = false
-          continue
+    try {
+      this.store.cancelRun(runId, reason, (dispatches) => {
+        // Detach before listeners can emit a terminal callback and remove the handle.
+        for (const dispatchId of dispatches) {
+          const handle = this.activeHandles.get(dispatchId)
+          this.activeHandles.delete(dispatchId)
+          if (handle) handles.push(handle)
         }
-        if (handle) handles.push(handle)
-      } else if (task.status !== 'succeeded' && task.status !== 'failed' && task.status !== 'cancelled') {
-        this.store.updateTask(runId, task.taskId, { status: 'cancelled', error: reason })
-        this.store.appendEvent(
-          { type: 'task.status', runId, taskId: task.taskId, status: 'cancelled', error: reason },
-          { runId, workspaceId: run.workspaceId }
-        )
-      }
+      })
+    } finally {
+      await Promise.allSettled(handles.map(async (handle) => handle.cancel(reason)))
     }
-
-    if (settled) this.finishRun(run, 'cancelled')
-    await Promise.allSettled(handles.map(async (handle) => handle.cancel(reason)))
     return this.store.getRun(runId)
   }
 
@@ -375,6 +361,9 @@ export class TrussOrchestrator {
       { type: 'worker.event', runId, taskId, dispatchId, nodeId, event },
       { runId, workspaceId }
     )
+
+    // A worker.event listener may have cancelled the run.
+    if (!isActiveDispatch(this.store.getTask(runId, taskId), dispatchId)) return
 
     if (event.type === 'artifact') {
       const artifact = this.store.createArtifact({

@@ -266,6 +266,157 @@ test('cancellation on running prevents local and both peer launches', async (t) 
   assert.deepEqual(rows().map((row) => [row.status, row.finished]), Array(4).fill(['cancelled', 1]))
 })
 
+test('repeated cancellation releases a remote handle once while cleanup is pending', { timeout: 5000 }, async (t) => {
+  const { runtime, store, start, orchestrator } = fixture(t)
+  const peer = new TrussRuntime({ name: 'worker' })
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  t.after(async () => {
+    release()
+    await peer.close()
+  })
+  let cancellations = 0
+  peer.registerExecutor({
+    kind: 'test',
+    async start({ dispatchId, emit }) {
+      emit({ type: 'question', questionId: 'q', prompt: 'Continue?', ts: Date.now() })
+      return {
+        dispatchId,
+        async cancel() {
+          cancellations++
+          await pending
+        }
+      }
+    }
+  })
+  const server = await peer.listen({ token: 'test', ws: { host: '127.0.0.1', port: 0 } })
+  await runtime.federation.connectPeer({
+    name: 'alias', url: `ws://127.0.0.1:${server.wsPort}`, token: 'test'
+  })
+  let pause!: () => void
+  const paused = new Promise<void>(resolve => { pause = resolve })
+  store.onEvent(({ event }) => {
+    if (event.type === 'task.status' && event.status === 'paused_question') pause()
+  })
+  const run = start({ node: 'alias' })
+  await paused
+  const first = orchestrator.cancelRun(run.id)
+  const second = await orchestrator.cancelRun(run.id)
+  assert.equal(second.status, 'cancelled')
+  await setImmediate()
+  release()
+  assert.deepEqual(await first, second)
+  assert.equal(cancellations, 1)
+})
+
+test('cancellation commits the whole run before listeners and handle cleanup', async (t) => {
+  const { runtime, store, orchestrator, workspace, rows, timeline, db } = fixture(t)
+  const starts: string[] = []
+  const cleanup: string[] = []
+  let late!: () => void
+  runtime.registerExecutor({
+    kind: 'test',
+    async start({ taskId, dispatchId, emit }) {
+      starts.push(taskId)
+      if (taskId === 'x') late = () => {
+        const ts = Date.now()
+        emit({ type: 'artifact', artifact: { kind: 'file', uri: 'late', mimeType: 'text/plain', metadata: {} }, ts })
+        emit({ type: 'question', questionId: 'late', prompt: 'late', ts })
+        emit({ type: 'completed', summary: 'late', ts })
+      }
+      return {
+        dispatchId,
+        async cancel() {
+          cleanup.push(taskId)
+          emit({ type: 'failed', code: 'RETRY', message: 'late', ts: Date.now() })
+          throw new Error('cleanup failed')
+        }
+      }
+    }
+  })
+  const run = orchestrator.createAndStartRun({
+    workspaceId: workspace.id, metadata: {},
+    tasks: ['a', 'x', 'b'].map(id => ({
+      id, dependsOn: id === 'b' ? ['x'] : [], executorKind: 'test', input: {}, maxRetries: 1
+    }))
+  })
+  await setImmediate()
+  const before = timeline()
+  const snapshot = store.getRun(run.id)
+  db.exec(`CREATE TRIGGER fault BEFORE INSERT ON events
+    WHEN json_extract(NEW.payload_json, '$.type') = 'run.status' BEGIN SELECT RAISE(IGNORE); END`)
+  await assert.rejects(orchestrator.cancelRun(run.id), /Cannot record run.status/)
+  assert.deepEqual(store.getRun(run.id), snapshot)
+  assert.deepEqual(rows().map(row => row.status), ['running', 'running'])
+  assert.deepEqual(timeline(), before)
+  assert.deepEqual(cleanup, [])
+  db.exec('DROP TRIGGER fault')
+  let observed
+  store.onEvent(({ event }) => {
+    if (event.type !== 'task.status' || event.status !== 'cancelled' || event.taskId !== 'a') return
+    observed = db.prepare('SELECT status FROM runs').get()?.status
+    late()
+    void orchestrator.cancelRun(run.id, 'nested')
+  })
+  const cancelled = await orchestrator.cancelRun(run.id, 'first')
+  assert.equal(observed, 'cancelled')
+  assert.deepEqual(await orchestrator.cancelRun(run.id), cancelled)
+  assert.deepEqual(cancelled.tasks.map(task => task.error), ['first', 'first', 'first'])
+  assert.deepEqual(starts, ['a', 'x'])
+  assert.deepEqual(cleanup, ['a', 'x'])
+  assert.deepEqual(timeline().slice(before.length), [
+    ...snapshot.tasks.map(task => ['cancelled', task.currentDispatchId ?? undefined]), ['cancelled']
+  ])
+})
+
+test('a cancellation listener error cannot strand a committed handle', async (t) => {
+  const { runtime, store, orchestrator, start } = fixture(t)
+  let cancellations = 0
+  runtime.registerExecutor({
+    kind: 'test',
+    async start({ dispatchId }) {
+      return { dispatchId, async cancel() { cancellations++ } }
+    }
+  })
+  const run = start()
+  await setImmediate()
+  store.onEvent(({ event }) => {
+    if (event.type === 'run.status') throw new Error('listener failed')
+  })
+  await assert.rejects(orchestrator.cancelRun(run.id), /listener failed/)
+  assert.equal((await orchestrator.cancelRun(run.id)).status, 'cancelled')
+  assert.equal(cancellations, 1)
+})
+
+test('cancellation during ready publication stops the remaining promotions', async (t) => {
+  const { store, orchestrator, workspace } = fixture(t)
+  store.onEvent(({ event }) => {
+    if (event.type === 'task.status' && event.status === 'ready') void orchestrator.cancelRun(event.runId)
+  })
+  const run = orchestrator.createAndStartRun({
+    workspaceId: workspace.id, metadata: {},
+    tasks: ['a', 'b'].map(id => ({ id, dependsOn: [], executorKind: 'test', input: {}, maxRetries: 0 }))
+  })
+  assert.deepEqual(run.tasks.map(task => task.status), ['cancelled', 'cancelled'])
+})
+
+test('cancelling from a worker question prevents a stale pause', async (t) => {
+  const { runtime, store, orchestrator, start } = fixture(t)
+  store.onEvent(({ event }) => {
+    if (event.type === 'worker.event') void orchestrator.cancelRun(event.runId)
+  })
+  runtime.registerExecutor({
+    kind: 'test',
+    async start({ dispatchId, emit }) {
+      emit({ type: 'question', questionId: 'q', prompt: 'Continue?', ts: Date.now() })
+      return { dispatchId, async cancel() {} }
+    }
+  })
+  const run = start()
+  await setImmediate()
+  assert.equal(store.getTask(run.id, 'a').status, 'cancelled')
+})
+
 test('cancellation closes an unplaced attempt before a blocked hook rejects', async (t) => {
   const { runtime, start, orchestrator, rows } = fixture(t)
   runtime.registerPlugin({
@@ -456,7 +607,7 @@ for (const fault of ['finish', 'diagnostic', 'worker.event', 'cancellation']) {
     if (fault === 'diagnostic') {
       db.exec('CREATE TRIGGER diag BEFORE UPDATE OF error ON tasks BEGIN SELECT RAISE(IGNORE); END')
     }
-    if (fault === 'cancellation') await orchestrator.cancelRun(run.id)
+    if (fault === 'cancellation') await assert.rejects(orchestrator.cancelRun(run.id), /Cannot finish dispatch/)
     finish()
     await setImmediate()
     const task = store.getTask(run.id, 'a')
