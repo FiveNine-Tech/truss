@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, StatementSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { TrussStore } from '@truss/orchestrator'
 import { TrussRuntime } from './runtime.js'
@@ -98,4 +98,35 @@ test('failure after writing the version rolls back both changes and closes the s
   assert.equal(connection?.isOpen, false)
   assert.equal(version(), 0)
   assert.equal(db.prepare('SELECT name FROM sqlite_schema').get(), undefined)
+})
+
+test('a second direct opener can finish a WAL migration after the first version read', t => {
+  const { path, db, version } = database(t)
+  db.exec('PRAGMA journal_mode = WAL')
+  db.exec(readFileSync(new URL('../fixtures/0.1.0.sql', import.meta.url), 'utf8'))
+  const get: (this: StatementSync) => ReturnType<StatementSync['get']> = StatementSync.prototype.get
+  let opened = false
+  const hook = t.mock.method(StatementSync.prototype, 'get', function (this: StatementSync) {
+    const row = get.call(this)
+    if (!opened && row?.user_version === 0) {
+      opened = true
+      new TrussStore(path).close()
+    }
+    return row
+  })
+  new TrussStore(path).close()
+  hook.mock.restore()
+  assert.ok(opened)
+  assert.equal(version(), 1)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const current = new TrussStore(path)
+    try {
+      assert.equal(current.getRun('r').status, 'succeeded')
+    } finally {
+      current.close()
+    }
+  } finally {
+    db.exec('ROLLBACK')
+  }
 })

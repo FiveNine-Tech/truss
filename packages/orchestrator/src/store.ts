@@ -57,7 +57,7 @@ export class TrussStore {
     this.db = new DatabaseSync(dbPath, { timeout: WRITE_TIMEOUT_MS })
     try {
       this.db.exec('PRAGMA foreign_keys = ON;')
-      this.transaction(() => this.migrateSchema())
+      this.migrateSchema()
       if (dbPath !== ':memory:') {
         this.db.exec('PRAGMA journal_mode = WAL;')
       }
@@ -523,8 +523,8 @@ export class TrussStore {
     return true
   }
 
-  private transaction<T>(write: () => T): T {
-    this.db.exec('BEGIN')
+  private transaction<T>(write: () => T, mode: 'DEFERRED' | 'IMMEDIATE' = 'DEFERRED'): T {
+    this.db.exec(`BEGIN ${mode}`)
     try {
       const result = write()
       this.db.exec('COMMIT')
@@ -1150,18 +1150,29 @@ export class TrussStore {
 
   private migrateSchema(): void {
     const migrations = [() => this.createSchemaV1()]
-    const version = this.db.prepare('PRAGMA user_version').get()?.user_version
-    if (typeof version !== 'number' || version < 0) {
-      throw new Error(`Invalid Truss schema version ${version}`)
+    const readVersion = () => {
+      const version = this.db.prepare('PRAGMA user_version').get()?.user_version
+      if (typeof version !== 'number' || version < 0) {
+        throw new Error(`Invalid Truss schema version ${version}`)
+      }
+      if (version > migrations.length) {
+        throw new Error(`Truss schema version ${version} is newer than supported version ${migrations.length}`)
+      }
+      return version
     }
-    if (version > migrations.length) {
-      throw new Error(`Truss schema version ${version} is newer than supported version ${migrations.length}`)
-    }
-    for (const [index, migrate] of migrations.entries()) {
-      if (index < version) continue
-      migrate()
-      this.db.exec(`PRAGMA user_version = ${index + 1}`)
-    }
+    if (readVersion() === migrations.length) return
+
+    // Another direct opener may finish migrating while we wait for the writer lock.
+    this.db.exec('PRAGMA busy_timeout = 1000')
+    this.transaction(() => {
+      const version = readVersion()
+      for (const [index, migrate] of migrations.entries()) {
+        if (index < version) continue
+        migrate()
+        this.db.exec(`PRAGMA user_version = ${index + 1}`)
+      }
+    }, 'IMMEDIATE')
+    this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`)
   }
 
   // Both empty databases and unversioned 0.1.0 stores start at version zero.
