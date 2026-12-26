@@ -99,7 +99,9 @@ export class TrussStore {
     const errors: unknown[] = []
     try {
       for (const stored of events) {
-        for (const { listener, runId, workspaceId } of this.eventListeners) {
+        for (const entry of [...this.eventListeners]) {
+          if (!this.eventListeners.has(entry)) continue
+          const { listener, runId, workspaceId } = entry
           if (runId !== undefined && runId !== stored.runId) continue
           if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
           try {
