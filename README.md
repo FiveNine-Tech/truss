@@ -151,15 +151,19 @@ child exits before the next prompt. The child starts an ephemeral in-memory
 loopback node in a new private temporary directory, waits up to 10 seconds for
 its readiness JSON, validates the loopback URL and generated token handoff,
 runs the CLI with the generated token, then stops and reaps the node and removes
-only that exact directory. It ignores inherited `TRUSS_TOKEN` and `TRUSS_URL`,
-never prints the token, and exits before running the CLI if creation, readiness
-or validation fails. Failure paths print only a fixed safe diagnostic; cleanup
+only that exact directory. It ignores inherited `TRUSS_TOKEN` and `TRUSS_URL`
+and clears inherited `TRUSS_PEER_TOKENS` and `TRUSS_PEER_TOKENS_FILE` inside the
+child, so the disposable mock node never inherits compute credentials or reads a
+parent peer-tokens file; the parent environment is unchanged. It never prints a
+token and exits before running the CLI if creation, readiness or validation
+fails. Failure paths print only a fixed safe diagnostic; cleanup
 bounds child termination before removing that exact directory:
 
 ```bash
 bash --noprofile --norc <<'BASH'
 set -euo pipefail
 MODE="${TRUSS_MODE:-generated}"
+unset TRUSS_PEER_TOKENS TRUSS_PEER_TOKENS_FILE
 if [ "$MODE" = explicit ]; then
   if [ -z "${TRUSS_TOKEN:-}" ]; then
     read -rsp 'Synthetic TRUSS_TOKEN: ' TRUSS_TOKEN < /dev/tty || { printf '\nQuick start failed\n' >&2; exit 1; }
@@ -253,7 +257,7 @@ try {
   if (!alive()) throw new Error('daemon exited before CLI')
   const cli = spawnSync(process.execPath, ['apps/truss-cli/dist/index.js', 'node', 'info', '--url', ready.wsUrl], {
     env: { ...process.env, TRUSS_URL: 'ws://127.0.0.1:9', ...(mode === 'explicit' ? {} : { TRUSS_TOKEN: token }) },
-    encoding: 'utf8', timeout: 10_000
+    encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL'
   })
   if (cli.status !== 0) throw new Error('CLI failed')
   const info = JSON.parse(cli.stdout)

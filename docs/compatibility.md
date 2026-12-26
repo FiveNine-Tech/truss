@@ -5,10 +5,11 @@ Verified on 2026-12-26 UTC against the tested historical baseline commit
 commits in this table keep package version `0.1.0` and RPC protocol version 1,
 so use the commit hash, not the package version, to identify behavior. At the
 time of this verification snapshot, main tip was `4f1f948` (#37) after that
-baseline; its additional dispatch behavior is described below. The six
-documented historical SDK/daemon combinations across three commits (`b0b3e34`,
-`5c15116` and `9a51a8f`) remain the recorded evidence; they were not rerun on
-`4f1f948`.
+baseline; its additional dispatch behavior is described below. Subsequent
+mainline `96389b6` (#40) adds optional restricted compute peer tokens without
+changing the historical evidence. The six documented historical SDK/daemon
+combinations across three commits (`b0b3e34`, `5c15116` and `9a51a8f`) remain the
+recorded evidence; they were not rerun on `4f1f948` or `96389b6`.
 
 ## Tested environment
 
@@ -105,11 +106,18 @@ snapshot):
 Keyed submission requires both an SDK that exposes `runs.submit` and a daemon
 that implements it. Old SDKs have no method and old daemons return
 `METHOD_NOT_FOUND`; do not silently fall back to keyless `run.create` when
-idempotency is required. The standard daemon configures one token. Callers
-sharing it share replay and conflict scope; rotating the generated token creates
-a new scope. Keep an explicit token stable only from a protected source if
-cross-restart deduplication is required, and never use a replay key as
-permission to retry uncertain external work.
+idempotency is required. Historical `b0b3e34`/`4f1f948` baseline daemons
+configured a single full-access operator token. Current mainline `96389b6`
+(#40) keeps the operator `token` (and optional `additionalTokens`) for full
+access and adds optional compute-only peer tokens restricted to `node.info`,
+`federation.dispatch`, `federation.sendInput` and `federation.cancel`; see
+[README](../README.md#restricted-peer-compute-tokens) and
+[architecture](architecture.md#peer-compute-tokens). Peer tokens cannot call
+`run.submit`. Replay and conflict scope is tied to the matched operator
+credential: callers sharing an operator token share scope, and rotating the
+generated operator token creates a new scope. Keep an explicit operator token
+stable only from a protected source if cross-restart deduplication is required,
+and never use a replay key as permission to retry uncertain external work.
 
 ## Upgrade and storage compatibility
 
@@ -146,6 +154,6 @@ Run from fresh exported source with isolated `HOME`, `TMPDIR` and caches:
 | `./scripts/test-installed.mjs` | Exit 0; seven local archives installed externally, daemon/CLI/SDK identity matched, tokenFile and token-redaction checks passed, mock tasks and replay passed. |
 | `./scripts/test-stage-example.mjs` | Exit 0; 20/20 happy paths (max 607 ms), rejection/cancellation/malformed CSV exported nothing. |
 | `./scripts/test-beam-example.mjs` | Exit 0; 20/20 happy paths (max 656 ms), exact safe-integer limit exported once, invalid cases exported nothing. |
-| Standalone daemon + CLI quick start | Requires Bash; block runs in an isolated `bash --noprofile --norc` child. Generated and explicit-token modes succeeded in a persistent interactive Bash test with consecutive pastes, a failure, and an explicit `/dev/tty` no-echo prompt; parent options, `umask`, traps, variables and environment stayed unchanged, and each child stopped/reaped its process and removed its exact temp directory before the next prompt. Injected no-op `mktemp`, existing destination, early daemon exit, wrong/missing URL, wrong token path, malformed readiness, timeout, CLI JSON failure, explicit-handoff failure and a TERM-ignoring child all exited nonzero with only fixed safe errors, no marker/token echo, bounded cleanup, and zero CLI calls for readiness failure. Existing `.truss` sentinel content/modes and an unrelated listener stayed untouched. |
+| Standalone daemon + CLI quick start | Requires Bash; block runs in an isolated `bash --noprofile --norc` child. Generated and explicit-token modes succeeded in a persistent interactive Bash test with consecutive pastes, a failure, and an explicit `/dev/tty` no-echo prompt; parent options, `umask`, traps, variables and environment stayed unchanged, and each child stopped/reaped its process and removed its exact temp directory before the next prompt. Injected no-op `mktemp`, existing destination, early daemon exit, wrong/missing URL, wrong token path, malformed readiness, timeout, CLI JSON failure, explicit-handoff failure and a TERM-ignoring child all exited nonzero with only fixed safe errors, no marker/token echo, bounded cleanup, and zero CLI calls for readiness failure. On merged main with #40, both modes cleared inherited synthetic `TRUSS_PEER_TOKENS` and `TRUSS_PEER_TOKENS_FILE` (including a nonexistent path), left the parent environment unchanged, and bounded TERM-ignoring CLI fixtures with SIGKILL in about 10.2 s with no echo, process or temp leftovers while normal CLI passed. Existing `.truss` sentinel content/modes and an unrelated listener stayed untouched. |
 | Backup/verify command failure checks | Bash block runs in an isolated child, prints `BACKUP_DATA=`/`VERIFY_DATA=` on success, and leaves those paths usable after exit while the synthetic source and original backup stay unchanged. No-op `mktemp`, a pre-existing destination, and forced copy failure aborted with fixed safe errors before consuming paths; parent options/`umask`/traps and no `/data` root path or pre-existing directory were touched. |
 | `4f1f948` snapshot merge | Fresh export of the merged documentation branch with #37 passed `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test` (including the #37 federation suites), and `pnpm demo:federation`. The historical six-combination matrix above was not rerun on `4f1f948`. |
