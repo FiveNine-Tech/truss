@@ -1,8 +1,9 @@
 # Upgrade, backup, restore, and recovery
 
-Applies to `0.1.0` commit `b0b3e34`; see [compatibility.md](compatibility.md) for
-tested commit combinations. Architecture details remain in
-[architecture.md](architecture.md).
+Historical drill baseline: `0.1.0` commit `b0b3e34`; current main `4f1f948`
+adds #37 dispatch-retry behavior without changing SQLite schema or target
+semantics (see [compatibility.md](compatibility.md)). Architecture details
+remain in [architecture.md](architecture.md).
 
 ## Safety rules
 
@@ -35,8 +36,9 @@ tested commit combinations. Architecture details remain in
 ## Pure schema version 1 to version 2 upgrade
 
 Schema version 1 is used by `0.1.0` commits before `run.submit`, for example
-`5c15116`. Current `b0b3e34` migrates compatible version 1 (and unversioned
-0.1.0) stores to version 2, which adds `run_submissions`. This migration
+`5c15116`. The tested `b0b3e34` baseline (and current main `4f1f948`, unchanged
+for storage) migrates compatible version 1 (and unversioned 0.1.0) stores to
+version 2, which adds `run_submissions`. This migration
 preserves stored runs, tasks, gates, artifacts, events and target fields; it
 does not convert or introduce object-target selectors. A version 1 binary
 refuses a version 2 store before changing journal mode.
@@ -81,8 +83,9 @@ records.
 
 Upgrade rules:
 
-- **Pure v1 to v2 schema upgrade:** current `b0b3e34` can open compatible v1
-  data, migrate it to v2, and continue dispatching stored object targets. You do
+- **Pure v1 to v2 schema upgrade:** the tested `b0b3e34` baseline (and current
+  main `4f1f948`) can open compatible v1 data, migrate it to v2, and continue
+  dispatching stored object targets. You do
   not need to finish or cancel object-target runs merely to migrate the schema.
   An older binary that supports only schema v1 still refuses the migrated v2
   store.
@@ -118,7 +121,7 @@ loopback, synthetic tokens, synthetic sample data and mock workers:
   2 runs, 3 tasks, 1 gate and 15 events.
 - Copied the stopped directory into a brand-new backup path (`cp -a`) and kept
   that original backup untouched. Copied the backup into a separate brand-new
-  upgrade target and started the `b0b3e34` daemon there: startup migrated to
+  upgrade target and started the historical `b0b3e34` baseline daemon there: startup migrated to
   `user_version = 2`, added `run_submissions`, preserved the open gate and
   pending downstream task, allowed synthetic gate approval to succeed the gated
   run, preserved the synthetic completed run, and persisted a synthetic
@@ -139,6 +142,10 @@ loopback, synthetic tokens, synthetic sample data and mock workers:
   and the open gate remained actionable and succeeded after synthetic approval.
   Replaying the same key, token and parameters returned the same failed run with
   attempts `1` and run count `1`; no retry was launched.
+- Backup/verify command failure simulations (no-op `mktemp`, a pre-existing
+  destination supplied by a mock, and forced `cp` failure) aborted immediately
+  before any path was consumed; the synthetic source backup stayed unchanged and
+  no root path or pre-existing directory was touched.
 
 ## Backup and restore procedure
 
@@ -148,14 +155,25 @@ keep the original backup untouched.
 
 ```sh
 # Stop the daemon cleanly and wait for exit 0 before copying the whole directory.
+set -euo pipefail
 umask 077
-BACKUP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-backup.XXXXXX")"
-cp -a -- /path/to/stopped-synthetic-data "$BACKUP_ROOT/data"
+BACKUP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-backup.XXXXXX")" || exit 1
+[ -n "$BACKUP_ROOT" ] && [ -d "$BACKUP_ROOT" ] && [ ! -L "$BACKUP_ROOT" ] && [ -z "$(ls -A -- "$BACKUP_ROOT")" ] || exit 1
+[ ! -e "$BACKUP_ROOT/data" ] || exit 1
+cp -a -- /path/to/stopped-synthetic-data "$BACKUP_ROOT/data" || exit 1
+[ -d "$BACKUP_ROOT/data" ] || exit 1
 
 # Keep $BACKUP_ROOT/data untouched. Verify only on a fresh target copy.
-VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-verify.XXXXXX")"
-cp -a -- "$BACKUP_ROOT/data" "$VERIFY_ROOT/data"
+VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-verify.XXXXXX")" || exit 1
+[ -n "$VERIFY_ROOT" ] && [ -d "$VERIFY_ROOT" ] && [ ! -L "$VERIFY_ROOT" ] && [ -z "$(ls -A -- "$VERIFY_ROOT")" ] || exit 1
+[ ! -e "$VERIFY_ROOT/data" ] || exit 1
+cp -a -- "$BACKUP_ROOT/data" "$VERIFY_ROOT/data" || exit 1
+[ -d "$VERIFY_ROOT/data" ] || exit 1
 ```
+
+Every `mktemp` and copy must succeed before its path is used; any failure aborts
+immediately. Do not reuse an existing target directory or continue after a
+partial copy.
 
 Restore:
 

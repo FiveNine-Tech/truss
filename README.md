@@ -144,60 +144,123 @@ workloads.
 
 ### Run a standalone node and query it with the CLI
 
-After the build above, Terminal 1 creates a new private directory for this
-example and starts a loopback node on an ephemeral port:
+After the build above, this single-terminal script starts an ephemeral in-memory
+loopback node in a new private temporary directory, waits up to 10 seconds for
+that child's readiness JSON, validates the loopback URL and generated token
+handoff, runs the CLI with the generated token, then stops and reaps the child
+and removes only that exact directory. It ignores inherited `TRUSS_TOKEN` and
+`TRUSS_URL`, never prints the token, and exits before running the CLI if
+creation, readiness or validation fails:
 
 ```bash
+set -euo pipefail
+MODE="${TRUSS_MODE:-generated}"
+if [ "$MODE" = explicit ]; then
+  : "${TRUSS_TOKEN:?export a protected synthetic TRUSS_TOKEN first}" || exit 1
+  export TRUSS_TOKEN
+elif [ "$MODE" = generated ]; then
+  unset TRUSS_TOKEN
+else
+  echo "Unknown TRUSS_MODE: $MODE" >&2
+  exit 1
+fi
 umask 077
-DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX")"
-printf 'Demo directory: %s\n' "$DEMO_DIR"
-env -u TRUSS_TOKEN node apps/trussd/dist/index.js \
-  --name local-node --host 127.0.0.1 --port 0 \
-  --data-dir "$DEMO_DIR/node" --mock-workers > "$DEMO_DIR/ready.json"
+DEMO_TMP="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX")" || exit 1
+[ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ] && [ -z "$(ls -A -- "$DEMO_TMP")" ] || exit 1
+DEMO_PID=""
+cleanup() {
+  status=$?
+  if [ -n "$DEMO_PID" ]; then
+    kill -TERM "$DEMO_PID" 2>/dev/null || true
+    wait "$DEMO_PID" 2>/dev/null || status=1
+  fi
+  if [ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ]; then
+    rm -rf -- "$DEMO_TMP" || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$MODE" = generated ]; then
+  env -u TRUSS_TOKEN TMPDIR="$DEMO_TMP" node apps/trussd/dist/index.js \
+    --name local-node --host 127.0.0.1 --port 0 --mock-workers \
+    >"$DEMO_TMP/ready.json" 2>"$DEMO_TMP/daemon.log" &
+else
+  TMPDIR="$DEMO_TMP" node apps/trussd/dist/index.js \
+    --name local-node --host 127.0.0.1 --port 0 --mock-workers \
+    >"$DEMO_TMP/ready.json" 2>"$DEMO_TMP/daemon.log" &
+fi
+DEMO_PID=$!
+node --input-type=module - "$DEMO_TMP" "$DEMO_TMP/ready.json" "$DEMO_TMP/daemon.log" "$DEMO_PID" "$MODE" <<'NODE'
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+
+const [tmpArg, readyPath, logPath, pidArg, mode] = process.argv.slice(2)
+const pid = Number(pidArg)
+const root = fs.realpathSync(tmpArg)
+const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+try {
+  const deadline = Date.now() + 10_000
+  let ready
+  while (!ready) {
+    if (!alive()) throw new Error('daemon exited before readiness')
+    if (Date.now() > deadline) throw new Error('readiness timed out')
+    const text = fs.existsSync(readyPath) ? fs.readFileSync(readyPath, 'utf8') : ''
+    if (text.trimEnd().endsWith('}')) ready = JSON.parse(text)
+    else await sleep(50)
+  }
+  const match = typeof ready.wsUrl === 'string' && /^ws:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(ready.wsUrl)
+  if (!match || Number(match[1]) > 65535) throw new Error('unexpected readiness URL')
+  if (typeof ready.nodeId !== 'string') throw new Error('incomplete readiness')
+  let token
+  if (mode === 'explicit') {
+    if (!process.env.TRUSS_TOKEN || Object.hasOwn(ready, 'tokenFile') || Object.hasOwn(ready, 'token')) {
+      throw new Error('unexpected explicit-token handoff')
+    }
+    token = process.env.TRUSS_TOKEN
+  } else {
+    if (typeof ready.tokenFile !== 'string') throw new Error('missing tokenFile')
+    const tokenDir = fs.realpathSync(path.dirname(ready.tokenFile))
+    const dirStat = fs.lstatSync(tokenDir)
+    const tokenStat = fs.lstatSync(ready.tokenFile)
+    if (path.dirname(tokenDir) !== root || !path.basename(tokenDir).startsWith('trussd-') ||
+        !dirStat.isDirectory() || dirStat.isSymbolicLink() || (dirStat.mode & 0o777) !== 0o700 ||
+        path.basename(ready.tokenFile) !== 'token' || !tokenStat.isFile() || tokenStat.isSymbolicLink() ||
+        tokenStat.nlink !== 1 || (tokenStat.mode & 0o777) !== 0o600) {
+      throw new Error('unexpected private token handoff')
+    }
+    token = fs.readFileSync(ready.tokenFile, 'utf8')
+    if (!/^[A-Za-z0-9_-]{32}$/.test(token)) throw new Error('invalid generated token')
+  }
+  if (!alive()) throw new Error('daemon exited before CLI')
+  const cli = spawnSync(process.execPath, ['apps/truss-cli/dist/index.js', 'node', 'info', '--url', ready.wsUrl], {
+    env: { ...process.env, TRUSS_URL: 'ws://127.0.0.1:9', ...(mode === 'explicit' ? {} : { TRUSS_TOKEN: token }) },
+    encoding: 'utf8', timeout: 10_000
+  })
+  if (cli.status !== 0) throw new Error('CLI failed')
+  const info = JSON.parse(cli.stdout)
+  const outputs = [cli.stdout, cli.stderr, fs.readFileSync(readyPath, 'utf8'), fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '']
+  if (info.nodeId !== ready.nodeId || outputs.some((text) => text.includes(token))) throw new Error('CLI verification failed')
+  console.log(`Node ${info.nodeId} answered at ${ready.wsUrl} (${mode} token, redacted)`)
+} catch (error) {
+  console.error(`Quick start failed: ${error instanceof Error ? error.message : 'unknown error'}`)
+  process.exitCode = 1
+}
+NODE
 ```
 
-`env -u TRUSS_TOKEN` ignores any preset token so this example uses a newly
-generated token stored in `$DEMO_DIR/node/token`; `--port 0` selects a free
-loopback port instead of using or probing another service. Readiness (URL and
-`tokenFile`, never the token value) is written to `$DEMO_DIR/ready.json`.
-Terminal 1 prints only the directory path.
-
-In Terminal 2, from the repository root, set `DEMO_DIR` to the exact path
-printed by Terminal 1. The terminals share only that path; these commands read
-the URL and token file from it without printing the token:
-
-```bash
-DEMO_DIR="/path/printed/by/terminal-1"
-READY="$DEMO_DIR/ready.json"
-until WS_URL="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).wsUrl' "$READY" 2>/dev/null)" && [ -n "$WS_URL" ]; do sleep 0.1; done
-TOKEN_FILE="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).tokenFile' "$READY")"
-TRUSS_TOKEN="$(cat "$TOKEN_FILE")" node apps/truss-cli/dist/index.js node info --url "$WS_URL"
-```
-
-The CLI command overrides any ambient `TRUSS_TOKEN` only for that process, and
-`--url` overrides any ambient `TRUSS_URL`, so it cannot query another service.
-
-Stop Terminal 1 with Ctrl-C (or SIGTERM) and wait for exit 0. Then remove only
-the unique `DEMO_DIR` created above; never delete `.truss` or any existing
-directory:
-
-```bash
-case "$DEMO_DIR" in
-  "${TMPDIR:-/tmp}"/truss-quickstart.*) rm -rf -- "$DEMO_DIR" ;;
-  *) echo "Refusing to remove unexpected path: $DEMO_DIR" ;;
-esac
-```
-
-The example intentionally unsets any preset `TRUSS_TOKEN` on the daemon command
-so a stale or foreign value cannot replace the generated handoff token. To use
-an explicit token instead, omit `env -u TRUSS_TOKEN` from Terminal 1 and provide
-it through protected environment/config (`TRUSS_TOKEN` preferred over
-command-line `--token`); explicit tokens are not persisted as a handoff file.
 Generated tokens rotate on restart and previous tokens are rejected; token-path
-collisions or links are refused. Keep a data directory for restarts and use a
-fresh directory for disposable tests. See
-[compatibility and support matrix](docs/compatibility.md) and
-[upgrade, backup, and recovery](docs/upgrade.md).
+collisions or links are refused. Keep a persistent `--data-dir` outside `$TMPDIR`
+only when you need restart state, and use a fresh directory for disposable tests.
+
+For explicit-token mode, export a protected synthetic token without echoing it
+(for example `read -rsp 'Synthetic TRUSS_TOKEN: ' TRUSS_TOKEN; echo; export TRUSS_TOKEN TRUSS_MODE=explicit`)
+and rerun the same block. Explicit mode expects no `tokenFile`, passes that same
+environment `TRUSS_TOKEN` directly to the CLI, and still ignores inherited
+`TRUSS_URL` via `--url`.
 
 Programmatic access uses `@truss/sdk` (and optional `@truss/protocol`); a trusted
 host imports `@truss/runtime` and registers explicit plugins such as
