@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { formatErrorMessage, safeError } from './error-format.js'
 import { FederationManager, type DispatchCallbackErrorContext } from './federation.js'
 import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
 import type { WorkerEvent } from '@truss/protocol'
@@ -16,6 +17,11 @@ function opaqueErrors(): [string, () => unknown][] {
         get() { throw new Error('message getter failed') }
       })
       return error
+    }],
+    ['revoked-proxy', () => {
+      const { proxy, revoke } = Proxy.revocable({}, {})
+      revoke()
+      return proxy
     }]
   ]
 }
@@ -572,6 +578,17 @@ test('async onEvent rejection is isolated and reported once', { timeout: 5000 },
   assert.deepEqual(unhandled, [])
   assert.equal(peer.client.isConnected, true)
   await handle.cancel()
+})
+
+test('error formatter isolates revoked proxies and preserves normal Error messages', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {})
+  revoke()
+  assert.equal(formatErrorMessage(proxy), 'Unknown error')
+  const wrapped = safeError(proxy)
+  assert.equal(wrapped.message, 'Unknown error')
+  const normal = new Error('normal message')
+  assert.equal(formatErrorMessage(normal), 'normal message')
+  assert.equal(safeError(normal), normal)
 })
 
 for (const [valueName, makeValue] of opaqueErrors()) {

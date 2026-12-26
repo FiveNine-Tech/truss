@@ -70,6 +70,11 @@ function opaqueErrors(): [string, () => unknown][] {
         get() { throw new Error('message getter failed') }
       })
       return error
+    }],
+    ['revoked-proxy', () => {
+      const { proxy, revoke } = Proxy.revocable({}, {})
+      revoke()
+      return proxy
     }]
   ]
 }
