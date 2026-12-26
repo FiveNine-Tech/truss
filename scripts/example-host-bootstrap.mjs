@@ -29,16 +29,25 @@ function launchHost({ dir, env, dataDir, args = [], envExtra = {}, preload }) {
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
   const exited = once(child, 'close')
   const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      reject(new Error('Example host readiness timed out'))
+    }, 10_000)
+    const finish = (value) => {
+      clearTimeout(timer)
+      resolve(value)
+    }
     const check = () => {
       if (!stdout.trimEnd().endsWith('}')) return
       try {
-        resolve(JSON.parse(stdout))
+        finish(JSON.parse(stdout))
       } catch {
+        clearTimeout(timer)
         reject(new Error('Invalid example host readiness JSON'))
       }
     }
     child.stdout.on('data', check)
-    exited.then(() => resolve(undefined))
+    exited.then(() => finish(undefined))
     check()
   })
   return { child, exited, ready, stdout: () => stdout, stderr: () => stderr }
@@ -349,6 +358,7 @@ function metadataFailurePreload(root, mode) {
 import { syncBuiltinESMExports } from 'node:module'
 const originalRename = fs.renameSync
 const originalOpen = fs.openSync
+const originalLink = fs.linkSync
 let failedRenames = 0
 fs.renameSync = function (oldPath, newPath, ...args) {
   const base = typeof newPath === 'string' ? newPath.slice(newPath.lastIndexOf('/') + 1) : ''
@@ -371,6 +381,15 @@ if (${JSON.stringify(mode)} === 'incomplete') {
       throw error
     }
     return originalOpen.call(this, path, ...args)
+  }
+  fs.linkSync = function (oldPath, newPath, ...args) {
+    const base = typeof newPath === 'string' ? newPath.slice(newPath.lastIndexOf('/') + 1) : ''
+    if (base === '.token-managed') {
+      const error = new Error('simulated metadata publish failure')
+      error.code = 'EIO'
+      throw error
+    }
+    return originalLink.call(this, oldPath, newPath, ...args)
   }
 }
 syncBuiltinESMExports()
@@ -481,6 +500,197 @@ async function checkIncompleteRestoration({ dir, env, label }) {
   }
 }
 
+function singleRenameFailurePreload(root, mode) {
+  const path = join(root, `single-rename-${mode}.mjs`)
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalRename = fs.renameSync
+let failed = false
+const base = value => typeof value === 'string' ? value.slice(Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\\\')) + 1) : ''
+fs.renameSync = function (oldPath, newPath, ...args) {
+  const oldBase = base(oldPath)
+  const newBase = base(newPath)
+  const hit =
+    (${JSON.stringify(mode)} === 'backup-token' && oldBase === 'token' && newBase.startsWith('.token-backup.')) ||
+    (${JSON.stringify(mode)} === 'backup-marker' && oldBase === '.token-managed' && newBase.startsWith('.token-marker-backup.')) ||
+    (${JSON.stringify(mode)} === 'publish-marker' && newBase === '.token-managed') ||
+    (${JSON.stringify(mode)} === 'publish-token' && newBase === 'token')
+  if (!failed && hit) {
+    failed = true
+    const error = new Error('simulated single rename failure')
+    error.code = 'EIO'
+    throw error
+  }
+  return originalRename.call(this, oldPath, newPath, ...args)
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+function fallbackInterruptionPreload(root) {
+  const path = join(root, 'fallback-interruption.mjs')
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalRename = fs.renameSync
+const originalWrite = fs.writeSync
+const originalUnlink = fs.unlinkSync
+let metadataFailed = false
+let wrotePartial = false
+let cleanupFailed = false
+const base = value => typeof value === 'string' ? value.slice(Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\\\')) + 1) : ''
+fs.renameSync = function (oldPath, newPath, ...args) {
+  if (base(newPath) === '.token-managed') {
+    metadataFailed = true
+    const error = new Error('simulated metadata rename failure')
+    error.code = 'EIO'
+    throw error
+  }
+  return originalRename.call(this, oldPath, newPath, ...args)
+}
+fs.writeSync = function (fd, buffer, ...args) {
+  if (metadataFailed) {
+    if (!wrotePartial) {
+      wrotePartial = true
+      const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer))
+      return originalWrite.call(this, fd, bytes.subarray(0, Math.min(7, bytes.length)))
+    }
+    const error = new Error('simulated recovery write failure')
+    error.code = 'EIO'
+    throw error
+  }
+  return originalWrite.call(this, fd, buffer, ...args)
+}
+fs.unlinkSync = function (path, ...args) {
+  if (metadataFailed && wrotePartial && !cleanupFailed) {
+    cleanupFailed = true
+    const error = new Error('simulated recovery cleanup failure')
+    error.code = 'EIO'
+    throw error
+  }
+  return originalUnlink.call(this, path, ...args)
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+async function checkSingleRenameFailures({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let initial
+  let recovered
+  let again
+  try {
+    initial = launchHost({ dir, env, dataDir })
+    const initialReady = await initial.ready
+    assert.ok(initialReady?.tokenFile, `${label} initial tokenFile missing`)
+    const previousToken = readFileSync(initialReady.tokenFile, 'utf8')
+    assert.equal(await stopHost(initial), 0)
+    const tokenPath = join(dataDir, 'token')
+    const markerPath = join(dataDir, '.token-managed')
+    const beforeToken = readFileSync(tokenPath)
+    const beforeMarker = readFileSync(markerPath)
+    const beforeTokenMode = statSync(tokenPath).mode & 0o777
+    const beforeMarkerMode = statSync(markerPath).mode & 0o777
+
+    for (const mode of ['backup-token', 'backup-marker', 'publish-marker', 'publish-token']) {
+      const failed = launchHost({
+        dir, env, dataDir, preload: singleRenameFailurePreload(root, mode)
+      })
+      assert.equal(await failed.ready, undefined, `${label} single ${mode} must prevent readiness`)
+      assert.equal((await failed.exited)[0], 1)
+      assert.equal(failed.stdout().trim(), '')
+      assert.equal(
+        failed.stdout().includes(previousToken) || failed.stderr().includes(previousToken),
+        false,
+        `${label} single ${mode} failure must not include credentials`
+      )
+      assert.equal(/restoration incomplete/i.test(failed.stderr()), false)
+      assert.equal(readFileSync(tokenPath).equals(beforeToken), true, `${label} token bytes changed for ${mode}`)
+      assert.equal(readFileSync(markerPath).equals(beforeMarker), true, `${label} metadata bytes changed for ${mode}`)
+      assert.equal(statSync(tokenPath).mode & 0o777, beforeTokenMode)
+      assert.equal(statSync(markerPath).mode & 0o777, beforeMarkerMode)
+      assert.equal(lstatSync(tokenPath).nlink, 1)
+      assert.equal(lstatSync(markerPath).nlink, 1)
+      assertNoTempFiles(dataDir)
+    }
+
+    recovered = launchHost({ dir, env, dataDir })
+    const recoveredReady = await recovered.ready
+    assert.ok(recoveredReady?.tokenFile, `${label} fault-cleared startup must succeed`)
+    const nextToken = readFileSync(recoveredReady.tokenFile, 'utf8')
+    assert.notEqual(nextToken, previousToken)
+    assert.notEqual(sdkProbe({ dir, env, ready: recoveredReady, token: previousToken }).status, 0)
+    assert.equal(sdkProbe({ dir, env, ready: recoveredReady, token: nextToken }).status, 0)
+    assert.equal(await stopHost(recovered), 0)
+
+    again = launchHost({ dir, env, dataDir })
+    const againReady = await again.ready
+    assert.ok(againReady?.tokenFile, `${label} repeated restart must succeed`)
+    const finalToken = readFileSync(againReady.tokenFile, 'utf8')
+    assert.notEqual(finalToken, nextToken)
+    assert.equal(sdkProbe({ dir, env, ready: againReady, token: finalToken }).status, 0)
+    assert.equal(await stopHost(again), 0)
+    assertNoTempFiles(dataDir)
+  } finally {
+    await killHost(initial)
+    await killHost(recovered)
+    await killHost(again)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function checkFallbackInterruption({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let initial
+  let failed
+  let recovered
+  let again
+  try {
+    initial = launchHost({ dir, env, dataDir })
+    const initialReady = await initial.ready
+    assert.ok(initialReady?.tokenFile, `${label} initial tokenFile missing`)
+    const previousToken = readFileSync(initialReady.tokenFile, 'utf8')
+    assert.equal(await stopHost(initial), 0)
+
+    failed = launchHost({ dir, env, dataDir, preload: fallbackInterruptionPreload(root) })
+    assert.equal(await failed.ready, undefined, `${label} interrupted recovery must prevent readiness`)
+    assert.equal((await failed.exited)[0], 1)
+    assert.equal(failed.stdout().trim(), '')
+    assert.equal(/restoration incomplete/i.test(failed.stderr()), true)
+    assert.equal(
+      failed.stdout().includes(previousToken) || failed.stderr().includes(previousToken),
+      false,
+      `${label} recovery diagnostic must not include credentials`
+    )
+    assert.equal(existsSync(join(dataDir, 'token')), false, `${label} lone token must not be published`)
+    assert.equal(lstatSync(join(dataDir, '.token-managed'), { throwIfNoEntry: false }), undefined)
+
+    recovered = launchHost({ dir, env, dataDir })
+    const recoveredReady = await recovered.ready
+    assert.ok(recoveredReady?.tokenFile, `${label} fault-cleared startup must succeed`)
+    const nextToken = readFileSync(recoveredReady.tokenFile, 'utf8')
+    assert.equal(sdkProbe({ dir, env, ready: recoveredReady, token: nextToken }).status, 0)
+    assert.equal(await stopHost(recovered), 0)
+
+    again = launchHost({ dir, env, dataDir })
+    const againReady = await again.ready
+    assert.ok(againReady?.tokenFile, `${label} repeated restart must succeed`)
+    const finalToken = readFileSync(againReady.tokenFile, 'utf8')
+    assert.notEqual(finalToken, nextToken)
+    assert.equal(sdkProbe({ dir, env, ready: againReady, token: finalToken }).status, 0)
+    assert.equal(await stopHost(again), 0)
+  } finally {
+    await killHost(initial)
+    await killHost(failed)
+    await killHost(recovered)
+    await killHost(again)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 export async function verifyExampleHostBootstrap({ dir, env, label }) {
   checkMemoryRejected({ dir, env, label })
   await checkAutoBootstrap({ dir, env, label })
@@ -490,4 +700,6 @@ export async function verifyExampleHostBootstrap({ dir, env, label }) {
   await checkShortWriteFailure({ dir, env, label })
   await checkMetadataRecovery({ dir, env, label })
   await checkIncompleteRestoration({ dir, env, label })
+  await checkSingleRenameFailures({ dir, env, label })
+  await checkFallbackInterruption({ dir, env, label })
 }

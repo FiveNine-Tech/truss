@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  closeSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   renameSync, unlinkSync, writeSync, type Stats
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 interface TokenMarker {
   version: 1
@@ -167,10 +167,28 @@ function restoreBackup(backupPath: string, targetPath: string): { ok: true } | {
     renameSync(backupPath, targetPath)
     return { ok: true }
   } catch (renameError) {
+    let staged: string | undefined
     try {
       assertSafeFile(lstatSync(backupPath), 'recovery backup')
       const content = readFileSync(backupPath, 'utf8')
-      writeExclusiveFile(targetPath, content)
+      // Stage privately so interrupted fallback writes never leave partial public files.
+      staged = writeExclusiveTemp(dirname(targetPath), 'restore', content)
+      try {
+        linkSync(staged, targetPath)
+      } catch (linkError) {
+        return { ok: false, code: `${errorCode(renameError)}/${errorCode(linkError)}` }
+      }
+      try {
+        unlinkSync(staged)
+        staged = undefined
+      } catch (cleanupError) {
+        try {
+          unlinkSync(targetPath)
+        } catch {
+          // Keep the cleanup failure diagnostic.
+        }
+        return { ok: false, code: `${errorCode(renameError)}/${errorCode(cleanupError)}` }
+      }
       try {
         unlinkSync(backupPath)
       } catch {
@@ -179,6 +197,14 @@ function restoreBackup(backupPath: string, targetPath: string): { ok: true } | {
       return { ok: true }
     } catch (fallbackError) {
       return { ok: false, code: `${errorCode(renameError)}/${errorCode(fallbackError)}` }
+    } finally {
+      if (staged) {
+        try {
+          unlinkSync(staged)
+        } catch {
+          // A private staging file cannot block a later handoff.
+        }
+      }
     }
   }
 }
@@ -200,12 +226,14 @@ export function writeLocalTokenFile(directory: string, token: string, fileName =
     tokenTemp = writeExclusiveTemp(directory, fileName, token)
     markerTemp = writeExclusiveTemp(directory, `${fileName}-managed`, markerContent)
     if (existing.hasToken) {
-      tokenBackup = unusedTempPath(directory, `${fileName}-backup`)
-      renameSync(tokenPath, tokenBackup)
+      const backup = unusedTempPath(directory, `${fileName}-backup`)
+      renameSync(tokenPath, backup)
+      tokenBackup = backup
     }
     if (existing.hasMarker) {
-      markerBackup = unusedTempPath(directory, `${fileName}-marker-backup`)
-      renameSync(markerPath, markerBackup)
+      const backup = unusedTempPath(directory, `${fileName}-marker-backup`)
+      renameSync(markerPath, backup)
+      markerBackup = backup
     }
     renameSync(markerTemp, markerPath)
     markerTemp = undefined

@@ -147,10 +147,11 @@ node), and the readiness JSON reports its path as `tokenFile`. Each handoff
 file is written to an exclusive temporary file and published by atomic rename;
 the token and metadata pair is not a single atomic transaction. Managed files
 rotate on restart, while collisions or links at the token path are rejected
-without modifying them. If restoration is incomplete, startup fails with a
-credential-free diagnostic and retains paired recovery backups instead of
-publishing a lone token. Hard kills or power loss can leave temporary or
-recovery files behind. Readiness, logs, connection output and errors never
+without modifying them. Rollback fallback stages the previous file privately
+and publishes it with an exclusive link when rename fails. If restoration is
+incomplete, startup fails with a credential-free diagnostic and retains paired
+recovery backups instead of publishing a lone token. Hard kills or power loss
+can leave temporary or recovery files behind. Readiness, logs, connection output and errors never
 include the token value. New data directories are created `0700` and handoff
 files `0600`; existing directories keep their permissions. Local file modes
 apply on POSIX; Windows relies on local ACLs and was not tested, and explicit
