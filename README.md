@@ -144,38 +144,53 @@ workloads.
 
 ### Run a standalone node and query it with the CLI
 
-After the build above, this single-terminal script starts an ephemeral in-memory
+Requires Bash. Paste this whole block as one command after the build above. It
+runs in an isolated `bash --noprofile --norc` child, so options, `umask`, traps,
+variables and failures do not affect the parent shell, and cleanup runs when the
+child exits before the next prompt. The child starts an ephemeral in-memory
 loopback node in a new private temporary directory, waits up to 10 seconds for
-that child's readiness JSON, validates the loopback URL and generated token
-handoff, runs the CLI with the generated token, then stops and reaps the child
-and removes only that exact directory. It ignores inherited `TRUSS_TOKEN` and
-`TRUSS_URL`, never prints the token, and exits before running the CLI if
-creation, readiness or validation fails:
+its readiness JSON, validates the loopback URL and generated token handoff,
+runs the CLI with the generated token, then stops and reaps the node and removes
+only that exact directory. It ignores inherited `TRUSS_TOKEN` and `TRUSS_URL`,
+never prints the token, and exits before running the CLI if creation, readiness
+or validation fails. Failure paths print only a fixed safe diagnostic; cleanup
+bounds child termination before removing that exact directory:
 
 ```bash
+bash --noprofile --norc <<'BASH'
 set -euo pipefail
 MODE="${TRUSS_MODE:-generated}"
 if [ "$MODE" = explicit ]; then
-  : "${TRUSS_TOKEN:?export a protected synthetic TRUSS_TOKEN first}" || exit 1
+  if [ -z "${TRUSS_TOKEN:-}" ]; then
+    read -rsp 'Synthetic TRUSS_TOKEN: ' TRUSS_TOKEN < /dev/tty || { printf '\nQuick start failed\n' >&2; exit 1; }
+    echo >&2
+  fi
   export TRUSS_TOKEN
 elif [ "$MODE" = generated ]; then
   unset TRUSS_TOKEN
 else
-  echo "Unknown TRUSS_MODE: $MODE" >&2
+  echo 'Quick start failed' >&2
   exit 1
 fi
 umask 077
-DEMO_TMP="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX")" || exit 1
-[ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ] && [ -z "$(ls -A -- "$DEMO_TMP")" ] || exit 1
+DEMO_TMP="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX" 2>/dev/null)" || { echo 'Quick start failed' >&2; exit 1; }
+[ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ] && [ -z "$(ls -A -- "$DEMO_TMP" 2>/dev/null)" ] || { echo 'Quick start failed' >&2; exit 1; }
 DEMO_PID=""
 cleanup() {
   status=$?
   if [ -n "$DEMO_PID" ]; then
     kill -TERM "$DEMO_PID" 2>/dev/null || true
+    for ((i = 0; i < 30; i++)); do
+      kill -0 "$DEMO_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$DEMO_PID" 2>/dev/null; then
+      kill -KILL "$DEMO_PID" 2>/dev/null || true
+    fi
     wait "$DEMO_PID" 2>/dev/null || status=1
   fi
   if [ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ]; then
-    rm -rf -- "$DEMO_TMP" || status=1
+    rm -rf -- "$DEMO_TMP" 2>/dev/null || status=1
   fi
   exit "$status"
 }
@@ -245,22 +260,25 @@ try {
   const outputs = [cli.stdout, cli.stderr, fs.readFileSync(readyPath, 'utf8'), fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '']
   if (info.nodeId !== ready.nodeId || outputs.some((text) => text.includes(token))) throw new Error('CLI verification failed')
   console.log(`Node ${info.nodeId} answered at ${ready.wsUrl} (${mode} token, redacted)`)
-} catch (error) {
-  console.error(`Quick start failed: ${error instanceof Error ? error.message : 'unknown error'}`)
+} catch {
+  console.error('Quick start failed')
   process.exitCode = 1
 }
 NODE
+BASH
 ```
 
 Generated tokens rotate on restart and previous tokens are rejected; token-path
 collisions or links are refused. Keep a persistent `--data-dir` outside `$TMPDIR`
 only when you need restart state, and use a fresh directory for disposable tests.
 
-For explicit-token mode, export a protected synthetic token without echoing it
-(for example `read -rsp 'Synthetic TRUSS_TOKEN: ' TRUSS_TOKEN; echo; export TRUSS_TOKEN TRUSS_MODE=explicit`)
-and rerun the same block. Explicit mode expects no `tokenFile`, passes that same
-environment `TRUSS_TOKEN` directly to the CLI, and still ignores inherited
-`TRUSS_URL` via `--url`.
+For explicit-token mode, paste the same block with its first line prefixed:
+`TRUSS_MODE=explicit bash --noprofile --norc <<'BASH'`. The child prompts on
+`/dev/tty` without echo when `TRUSS_TOKEN` is unset, or accepts `TRUSS_TOKEN` only
+for that child invocation; never export it in the parent shell (prefix with
+`env -u TRUSS_TOKEN` if the parent already exports one). Explicit mode expects
+no `tokenFile`, passes that child-only credential directly to the CLI, and
+still ignores inherited `TRUSS_URL` via `--url`.
 
 Programmatic access uses `@truss/sdk` (and optional `@truss/protocol`); a trusted
 host imports `@truss/runtime` and registers explicit plugins such as

@@ -3,10 +3,12 @@
 Verified on 2026-12-26 UTC against the tested historical baseline commit
 `b0b3e34` (`0.1.0`, RPC protocol version 1, SQLite schema version 2). All
 commits in this table keep package version `0.1.0` and RPC protocol version 1,
-so use the commit hash, not the package version, to identify behavior. Current
-main is `4f1f948` (#37) after that baseline; its additional dispatch behavior
-is described below, while the six-commit SDK/daemon matrix below remains the
-recorded evidence for `b0b3e34` and its ancestors and was not rerun on `4f1f948`.
+so use the commit hash, not the package version, to identify behavior. At the
+time of this verification snapshot, main tip was `4f1f948` (#37) after that
+baseline; its additional dispatch behavior is described below. The six
+documented historical SDK/daemon combinations across three commits (`b0b3e34`,
+`5c15116` and `9a51a8f`) remain the recorded evidence; they were not rerun on
+`4f1f948`.
 
 ## Tested environment
 
@@ -31,7 +33,7 @@ recorded evidence for `b0b3e34` and its ancestors and was not rerun on `4f1f948`
 
 | Surface | Verified boundary |
 | :--- | :--- |
-| Programmatic client | `@truss/sdk` and optional `@truss/protocol` over loopback RPC. Current SDK checks `protocolVersion` before other calls and validates replies. |
+| Programmatic client | `@truss/sdk` and optional `@truss/protocol` over loopback RPC. The SDK in this snapshot checks `protocolVersion` before other calls and validates replies. |
 | Trusted host and plugins | `@truss/runtime` registers explicit `WorkerExecutor`s and `TrussPlugin`s in code. Stock `trussd` only wires the optional mock plugin (`--mock-workers`). |
 | Mock federation demo | `pnpm demo:federation` runs two `TrussRuntime` nodes in one process on loopback with scripted mock workers. It is not a multi-host, GPU, or real-worker test. |
 | Stage and Beam examples | Local installed-archive verification with deterministic workers and real files in one workspace. No Stage/Beam application, GPU, model account, or remote host is included. |
@@ -43,15 +45,15 @@ recorded evidence for `b0b3e34` and its ancestors and was not rerun on `4f1f948`
 | Commit | Position | Package version | Protocol | SQLite schema | Relevant behavior |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `b0b3e34` | tested historical baseline (includes #28, #34 and #36) | `0.1.0` | 1 | 2 | Exact `{ id }` selector (#28), `run.submit` with caller-scoped keys (#34), RPC reply validation, generated `tokenFile` bootstrap and credential-safe readiness/logs (#36), restart recovery |
-| `4f1f948` | current main (adds #37 to `b0b3e34`) | `0.1.0` | 1 | 2 | Baseline plus #37: ambiguous federated dispatch stream error or early close without a terminal event fails once as non-retryable `PEER_STREAM_ERROR` with outcome-unknown diagnostic even if the peer stays connected; explicit retryable failures still retry; late events after a terminal event are ignored; local callback/recording faults stay local without retry; error values use safe fixed text |
+| `4f1f948` | main snapshot for this verification (adds #37 to `b0b3e34`) | `0.1.0` | 1 | 2 | Baseline plus #37: ambiguous federated dispatch stream error or early close without a terminal event fails once as non-retryable `PEER_STREAM_ERROR` with outcome-unknown diagnostic even if the peer stays connected; explicit retryable failures still retry; late events after a terminal event are ignored; local callback/recording faults stay local without retry; error values use safe fixed text |
 | `5c15116` | previous main (before #34 and #36; includes #28) | `0.1.0` | 1 | 1 | Exact `{ id }` selector and reply validation; **no `run.submit`** (#34); **no `tokenFile` or redacted bootstrap** (#36): readiness stdout prints the plaintext `token` |
 | `9a51a8f` | older main (before #28, #32, #34 and #36) | `0.1.0` | 1 | 1 | String-only `target.node` declarations (no #28 exact object selector); **no `run.submit`** (#34); readiness stdout prints the plaintext `token` and writes no `tokenFile` (#36 absent) |
 
 ## Tested SDK and daemon combinations
 
 All rows used loopback and synthetic tokens. The no-token readiness/log
-guarantee applies **only to the verified `b0b3e34` baseline daemon** (and current
-main `4f1f948`, which retains #36 unchanged): it writes an owner-only
+guarantee applies **only to the verified `b0b3e34` baseline daemon** (and the
+`4f1f948` snapshot, which retains #36 unchanged): it writes an owner-only
 `tokenFile`, omits the token from readiness and errors, and was checked with
 both daemon and CLI/SDK output. `5c15116` and `9a51a8f` print the
 plaintext token in readiness stdout and have no `tokenFile`; protect that raw
@@ -71,9 +73,9 @@ An RPC `protocolVersion` other than 1 is rejected by both current and tested
 older SDKs at connect time with `PEER_UNAVAILABLE` before any write. Application
 versions may differ while protocol version 1 matches.
 
-## Current main beyond the historical baseline (PR #37)
+## Main snapshot beyond the historical baseline (PR #37)
 
-Current main `4f1f948` (#37) adds non-retryable handling for ambiguous federated
+The `4f1f948` snapshot (#37) adds non-retryable handling for ambiguous federated
 dispatch. If a peer dispatch stream errors or closes before a terminal
 `WorkerEvent`, the task fails once with `PEER_STREAM_ERROR` and an
 outcome-unknown diagnostic, even when the peer remains connected; it is not
@@ -88,8 +90,8 @@ matrix above was not rerun on `4f1f948`.
 ## Idempotent submission limits
 
 `run.submit` is described in [architecture](architecture.md#idempotent-submission).
-Observed behavior on the tested `b0b3e34` baseline (unchanged in current main
-`4f1f948`):
+Observed behavior on the tested `b0b3e34` baseline (unchanged in the `4f1f948`
+snapshot):
 
 | Case | Observed result |
 | :--- | :--- |
@@ -111,8 +113,8 @@ permission to retry uncertain external work.
 
 ## Upgrade and storage compatibility
 
-- **Schema v1 to v2 only:** the tested `b0b3e34` baseline (and current main
-  `4f1f948`, unchanged for schema) accepts empty stores, the 0.1.0 unversioned
+- **Schema v1 to v2 only:** the tested `b0b3e34` baseline (and the `4f1f948`
+  snapshot, unchanged for schema) accepts empty stores, the 0.1.0 unversioned
   fixture and schema version 1 stores, and migrates them atomically to schema
   version 2 (adding `run_submissions`). Stored `target` fields are not
   converted. A schema version 1 binary rejects a version 2 store before changing
@@ -121,8 +123,8 @@ permission to retry uncertain external work.
   open gate preserved runs, tasks and events; restore and re-migration also
   passed. See [upgrade.md](upgrade.md).
 - **Object selector is separate from schema:** `{ id }` arrived in commit
-  `34e7d69` (#28), before schema v2. The `b0b3e34` baseline (and current main
-  `4f1f948`) can dispatch stored object targets after a pure v1 to v2 migration. Before writing new `{ id }` targets,
+  `34e7d69` (#28), before schema v2. The `b0b3e34` baseline (and the `4f1f948`
+  snapshot) can dispatch stored object targets after a pure v1 to v2 migration. Before writing new `{ id }` targets,
   upgrade the coordinator and every SDK or application that reads task records;
   old servers return `INVALID_PARAMS`, and old readers treat the field as a
   string. Before downgrading to a coordinator predating `{ id }`, let
@@ -144,6 +146,6 @@ Run from fresh exported source with isolated `HOME`, `TMPDIR` and caches:
 | `./scripts/test-installed.mjs` | Exit 0; seven local archives installed externally, daemon/CLI/SDK identity matched, tokenFile and token-redaction checks passed, mock tasks and replay passed. |
 | `./scripts/test-stage-example.mjs` | Exit 0; 20/20 happy paths (max 607 ms), rejection/cancellation/malformed CSV exported nothing. |
 | `./scripts/test-beam-example.mjs` | Exit 0; 20/20 happy paths (max 656 ms), exact safe-integer limit exported once, invalid cases exported nothing. |
-| Standalone daemon + CLI quick start | Exit 0 for generated and explicit-token modes; the single-terminal script used an in-memory node, a new private temp directory, bounded 10 s readiness/CLI waits, validated the loopback URL/port and generated handoff (or explicit env token with no `tokenFile`), ignored ambient `TRUSS_TOKEN`/`TRUSS_URL`, printed no token, stopped/reaped its child and removed only its exact directory. Injected no-op `mktemp`, early daemon exit, wrong/missing URL, wrong token path, malformed readiness, timeout and explicit-handoff failures exited nonzero without invoking CLI or leaving temp/root paths behind. Existing `.truss` sentinel content/modes and an unrelated listener stayed untouched. |
-| Backup/verify command failure checks | New `mktemp` paths and copies succeeded with the synthetic source backup unchanged. No-op `mktemp`, a pre-existing destination, and forced copy failure aborted before consuming paths; no `/data` root path or pre-existing directory was touched. |
-| Current main `4f1f948` merge | Fresh export of the merged documentation branch with #37 passed `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test` (including the #37 federation suites), and `pnpm demo:federation`. The historical six-combination matrix above was not rerun on `4f1f948`. |
+| Standalone daemon + CLI quick start | Requires Bash; block runs in an isolated `bash --noprofile --norc` child. Generated and explicit-token modes succeeded in a persistent interactive Bash test with consecutive pastes, a failure, and an explicit `/dev/tty` no-echo prompt; parent options, `umask`, traps, variables and environment stayed unchanged, and each child stopped/reaped its process and removed its exact temp directory before the next prompt. Injected no-op `mktemp`, existing destination, early daemon exit, wrong/missing URL, wrong token path, malformed readiness, timeout, CLI JSON failure, explicit-handoff failure and a TERM-ignoring child all exited nonzero with only fixed safe errors, no marker/token echo, bounded cleanup, and zero CLI calls for readiness failure. Existing `.truss` sentinel content/modes and an unrelated listener stayed untouched. |
+| Backup/verify command failure checks | Bash block runs in an isolated child, prints `BACKUP_DATA=`/`VERIFY_DATA=` on success, and leaves those paths usable after exit while the synthetic source and original backup stay unchanged. No-op `mktemp`, a pre-existing destination, and forced copy failure aborted with fixed safe errors before consuming paths; parent options/`umask`/traps and no `/data` root path or pre-existing directory were touched. |
+| `4f1f948` snapshot merge | Fresh export of the merged documentation branch with #37 passed `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test` (including the #37 federation suites), and `pnpm demo:federation`. The historical six-combination matrix above was not rerun on `4f1f948`. |

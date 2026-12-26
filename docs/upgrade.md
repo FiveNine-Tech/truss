@@ -1,8 +1,8 @@
 # Upgrade, backup, restore, and recovery
 
-Historical drill baseline: `0.1.0` commit `b0b3e34`; current main `4f1f948`
-adds #37 dispatch-retry behavior without changing SQLite schema or target
-semantics (see [compatibility.md](compatibility.md)). Architecture details
+Historical drill baseline: `0.1.0` commit `b0b3e34`; the verification main
+snapshot `4f1f948` adds #37 dispatch-retry behavior without changing SQLite
+schema or target semantics (see [compatibility.md](compatibility.md)). Architecture details
 remain in [architecture.md](architecture.md).
 
 ## Safety rules
@@ -36,7 +36,7 @@ remain in [architecture.md](architecture.md).
 ## Pure schema version 1 to version 2 upgrade
 
 Schema version 1 is used by `0.1.0` commits before `run.submit`, for example
-`5c15116`. The tested `b0b3e34` baseline (and current main `4f1f948`, unchanged
+`5c15116`. The tested `b0b3e34` baseline (and the `4f1f948` snapshot, unchanged
 for storage) migrates compatible version 1 (and unversioned 0.1.0) stores to
 version 2, which adds `run_submissions`. This migration
 preserves stored runs, tasks, gates, artifacts, events and target fields; it
@@ -83,8 +83,8 @@ records.
 
 Upgrade rules:
 
-- **Pure v1 to v2 schema upgrade:** the tested `b0b3e34` baseline (and current
-  main `4f1f948`) can open compatible v1 data, migrate it to v2, and continue
+- **Pure v1 to v2 schema upgrade:** the tested `b0b3e34` baseline (and the
+  `4f1f948` snapshot) can open compatible v1 data, migrate it to v2, and continue
   dispatching stored object targets. You do
   not need to finish or cancel object-target runs merely to migrate the schema.
   An older binary that supports only schema v1 still refuses the migrated v2
@@ -153,27 +153,34 @@ Use placeholder paths and a synthetic token; these commands apply only to
 isolated copies, never production data. Create fresh private destinations and
 keep the original backup untouched.
 
-```sh
+```bash
 # Stop the daemon cleanly and wait for exit 0 before copying the whole directory.
+# Requires Bash; this block runs in an isolated child so exit/set/umask do not
+# affect the parent shell, and failures leave the parent terminal usable.
+bash --noprofile --norc <<'BASH'
 set -euo pipefail
 umask 077
-BACKUP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-backup.XXXXXX")" || exit 1
-[ -n "$BACKUP_ROOT" ] && [ -d "$BACKUP_ROOT" ] && [ ! -L "$BACKUP_ROOT" ] && [ -z "$(ls -A -- "$BACKUP_ROOT")" ] || exit 1
-[ ! -e "$BACKUP_ROOT/data" ] || exit 1
-cp -a -- /path/to/stopped-synthetic-data "$BACKUP_ROOT/data" || exit 1
-[ -d "$BACKUP_ROOT/data" ] || exit 1
+BACKUP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-backup.XXXXXX" 2>/dev/null)" || { echo 'Backup setup failed' >&2; exit 1; }
+[ -n "$BACKUP_ROOT" ] && [ -d "$BACKUP_ROOT" ] && [ ! -L "$BACKUP_ROOT" ] && [ -z "$(ls -A -- "$BACKUP_ROOT" 2>/dev/null)" ] || { echo 'Backup setup failed' >&2; exit 1; }
+[ ! -e "$BACKUP_ROOT/data" ] || { echo 'Backup setup failed' >&2; exit 1; }
+cp -a -- /path/to/stopped-synthetic-data "$BACKUP_ROOT/data" 2>/dev/null || { echo 'Backup copy failed' >&2; exit 1; }
+[ -d "$BACKUP_ROOT/data" ] || { echo 'Backup copy failed' >&2; exit 1; }
 
 # Keep $BACKUP_ROOT/data untouched. Verify only on a fresh target copy.
-VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-verify.XXXXXX")" || exit 1
-[ -n "$VERIFY_ROOT" ] && [ -d "$VERIFY_ROOT" ] && [ ! -L "$VERIFY_ROOT" ] && [ -z "$(ls -A -- "$VERIFY_ROOT")" ] || exit 1
-[ ! -e "$VERIFY_ROOT/data" ] || exit 1
-cp -a -- "$BACKUP_ROOT/data" "$VERIFY_ROOT/data" || exit 1
-[ -d "$VERIFY_ROOT/data" ] || exit 1
+VERIFY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/truss-verify.XXXXXX" 2>/dev/null)" || { echo 'Backup setup failed' >&2; exit 1; }
+[ -n "$VERIFY_ROOT" ] && [ -d "$VERIFY_ROOT" ] && [ ! -L "$VERIFY_ROOT" ] && [ -z "$(ls -A -- "$VERIFY_ROOT" 2>/dev/null)" ] || { echo 'Backup setup failed' >&2; exit 1; }
+[ ! -e "$VERIFY_ROOT/data" ] || { echo 'Backup setup failed' >&2; exit 1; }
+cp -a -- "$BACKUP_ROOT/data" "$VERIFY_ROOT/data" 2>/dev/null || { echo 'Backup copy failed' >&2; exit 1; }
+[ -d "$VERIFY_ROOT/data" ] || { echo 'Backup copy failed' >&2; exit 1; }
+printf 'BACKUP_DATA=%s\nVERIFY_DATA=%s\n' "$BACKUP_ROOT/data" "$VERIFY_ROOT/data"
+BASH
 ```
 
 Every `mktemp` and copy must succeed before its path is used; any failure aborts
-immediately. Do not reuse an existing target directory or continue after a
-partial copy.
+only the isolated child immediately. Do not reuse an existing target directory
+or continue after a partial copy. On success the block prints `BACKUP_DATA=...`
+and `VERIFY_DATA=...`; both paths remain on disk for later upgrade or restore
+steps, while the original backup stays untouched.
 
 Restore:
 
