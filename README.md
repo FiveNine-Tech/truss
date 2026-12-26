@@ -288,6 +288,27 @@ host imports `@truss/runtime` and registers explicit plugins such as
 file-output integrations see the Stage and Beam examples. Remote hosts, real
 GPU/model workloads, and paid services are not verified or promised here.
 
+### Restricted Peer Compute Tokens
+
+A receiver can accept optional independent compute tokens restricted to
+`node.info`, `federation.dispatch`, `federation.sendInput` and
+`federation.cancel`. Pass `peerTokens` to `runtime.listen`, or give `trussd` an
+owner-only file with one token per line via `--peer-tokens-file` /
+`TRUSS_PEER_TOKENS_FILE` (or comma/newline separated `TRUSS_PEER_TOKENS`).
+Existing `token` and `additionalTokens` remain full operator access. The
+receiving node enforces the restriction, so upgrade receivers first and keep
+both ends upgraded. Older receivers ignore `peerTokens`: a value configured
+only there fails authentication (such as `node.info`), and only a value
+separately configured as `token` or `additionalTokens` gets full operator
+access, so never move a compute token into those settings to restore a
+connection. Configuration has no live reload: before each restart, finish or
+safely handle active and input-waiting dispatches, then add the new token and
+restart, reconnect and verify with the expected fingerprint, remove the old
+token, and restart again. Peer tokens can still invoke any registered executor,
+so keep operator tokens separate and protect compute tokens as execution
+secrets. See [docs/architecture.md](docs/architecture.md) for configuration,
+rollback limits and the trust boundary.
+
 ---
 
 ## License
