@@ -149,6 +149,38 @@ export class TrussOrchestrator {
     await Promise.allSettled(handles.map((h) => h.cancel('Runtime shutting down')))
   }
 
+  private cancelBlockedTasks(run: RunRecord, byId: Map<string, TaskRecord>): void {
+    const queue = run.tasks.filter((task) => task.status === 'failed' || task.status === 'cancelled')
+    if (!queue.length) return
+
+    const dependents = new Map<string, string[]>()
+    for (const task of run.tasks) {
+      if (task.status !== 'pending') continue
+      for (const dep of task.dependsOn) {
+        const list = dependents.get(dep) ?? []
+        list.push(task.taskId)
+        dependents.set(dep, list)
+      }
+    }
+
+    const error = 'Skipped because an upstream dependency failed or was cancelled'
+    const runId = run.id
+    // Iterate appended tasks too, so each cancellation reaches its dependents in this pass.
+    for (const upstream of queue) {
+      for (const taskId of dependents.get(upstream.taskId) ?? []) {
+        if (byId.get(taskId)?.status !== 'pending') continue
+        const updated = this.store.transitionPendingTask(runId, taskId, 'cancelled', error)
+        if (!updated) continue
+        byId.set(taskId, updated)
+        queue.push(updated)
+        this.store.appendEvent(
+          { type: 'task.status', runId, taskId, status: 'cancelled', error },
+          { runId, workspaceId: run.workspaceId }
+        )
+      }
+    }
+  }
+
   private scheduleRunInBackground(runId: string): void {
     void this.scheduleRun(runId).catch((error) => {
       process.emitWarning(`Cannot schedule run ${runId}: ${error}`)
@@ -161,38 +193,18 @@ export class TrussOrchestrator {
 
     const byId = new Map(run.tasks.map((t) => [t.taskId, t]))
 
-    // 1. Promote pending tasks whose upstream dependencies all succeeded.
-    for (const task of run.tasks) {
+    // 1. Cancel blocked tasks and promote those whose dependencies all succeeded.
+    this.cancelBlockedTasks(run, byId)
+    for (const task of byId.values()) {
       if (task.status !== 'pending') continue
-      const allDepsSucceeded = task.dependsOn.every((dep) => byId.get(dep)?.status === 'succeeded')
-      const anyDepFailed = task.dependsOn.some((dep) => {
-        const st = byId.get(dep)?.status
-        return st === 'failed' || st === 'cancelled'
-      })
-      if (anyDepFailed) {
-        const updated = this.store.updateTask(runId, task.taskId, {
-          status: 'cancelled',
-          error: 'Skipped because an upstream dependency failed or was cancelled'
-        })
-        byId.set(task.taskId, updated)
-        this.store.appendEvent(
-          {
-            type: 'task.status',
-            runId,
-            taskId: task.taskId,
-            status: 'cancelled',
-            error: updated.error
-          },
-          { runId, workspaceId: run.workspaceId }
-        )
-      } else if (allDepsSucceeded) {
-        const updated = this.store.updateTask(runId, task.taskId, { status: 'ready' })
-        byId.set(task.taskId, updated)
-        this.store.appendEvent(
-          { type: 'task.status', runId, taskId: task.taskId, status: 'ready' },
-          { runId, workspaceId: run.workspaceId }
-        )
-      }
+      if (!task.dependsOn.every((dep) => byId.get(dep)?.status === 'succeeded')) continue
+      const updated = this.store.transitionPendingTask(runId, task.taskId, 'ready')
+      if (!updated) continue
+      byId.set(task.taskId, updated)
+      this.store.appendEvent(
+        { type: 'task.status', runId, taskId: task.taskId, status: 'ready' },
+        { runId, workspaceId: run.workspaceId }
+      )
     }
 
     // 2. Dispatch ready tasks (or open pre-execution gates).

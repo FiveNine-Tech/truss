@@ -1,9 +1,11 @@
+import { once } from 'node:events'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   RPC_PROTOCOL_VERSION,
   type Artifact,
   type NodeInfo,
+  type RuntimeEventEnvelope,
   type TrussPlugin,
   type WorkerEvent,
   type WorkerExecutor,
@@ -176,66 +178,32 @@ export class TrussRuntime {
       'mailbox.list': (params) => ({ messages: this.store.listMail(params.runId, params.to) }),
 
       'events.subscribe': async (params, emit, ctx) => {
-        const matchesFilter = (envelope: ReturnType<TrussStore['listEvents']>[number]): boolean => {
-          const ev = envelope.event
-          if (params.runId) {
-            const evRunId =
-              'runId' in ev
-                ? ev.runId
-                : 'gate' in ev
-                  ? ev.gate.runId
-                  : 'artifact' in ev
-                    ? ev.artifact.runId
-                    : 'message' in ev
-                      ? ev.message.runId
-                      : undefined
-            if (evRunId !== params.runId) return false
-          }
-          if (params.workspaceId) {
-            const evWsId =
-              'workspaceId' in ev
-                ? ev.workspaceId
-                : 'artifact' in ev
-                  ? ev.artifact.workspaceId
-                  : undefined
-            if (evWsId !== params.workspaceId) return false
-          }
-          return true
-        }
-
+        if (ctx.signal.aborted) return
         let lastSentSeq = params.afterSeq ?? 0
-        if (params.afterSeq !== undefined) {
-          for (const past of this.store.listEvents({
-            afterSeq: params.afterSeq,
-            runId: params.runId,
-            workspaceId: params.workspaceId
-          })) {
-            emit(past)
-            lastSentSeq = Math.max(lastSentSeq, past.seq)
-          }
+        const send = (envelope: RuntimeEventEnvelope) => {
+          if (envelope.seq <= lastSentSeq || ctx.signal.aborted) return
+          lastSentSeq = envelope.seq
+          emit(envelope)
         }
 
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) {
-            resolve()
-            return
-          }
-          const unsubscribe = this.store.onEvent((envelope) => {
-            if (envelope.seq <= lastSentSeq) return
-            if (matchesFilter(envelope)) {
-              lastSentSeq = envelope.seq
-              emit(envelope)
+        let replay = params.afterSeq === undefined ? undefined : this.store.listEvents(params)
+        const unsubscribe = this.store.onEvent((envelope) => {
+          // A synchronous emit can produce new events before the snapshot is exhausted.
+          if (replay) replay.push(envelope)
+          else send(envelope)
+        }, params)
+        try {
+          if (replay) {
+            for (const past of replay) {
+              if (ctx.signal.aborted) return
+              send(past)
             }
-          })
-          ctx.signal.addEventListener(
-            'abort',
-            () => {
-              unsubscribe()
-              resolve()
-            },
-            { once: true }
-          )
-        })
+            replay = undefined
+          }
+          if (!ctx.signal.aborted) await once(ctx.signal, 'abort')
+        } finally {
+          unsubscribe()
+        }
       },
 
       'federation.dispatch': async (params, emit, ctx) => {

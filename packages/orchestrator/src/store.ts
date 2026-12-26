@@ -38,10 +38,19 @@ export type DispatchSettlement = {
   | { status: 'succeeded' | 'review_gate'; nodeId: string; summary: string; output?: unknown; prompt?: string }
 )
 
+type EventScope = Pick<RpcParamsOutput<'events.subscribe'>, 'runId' | 'workspaceId'>
+type EventListener = (envelope: RuntimeEventEnvelope) => void
+
+interface StoredEvent {
+  envelope: RuntimeEventEnvelope
+  runId: string | null
+  workspaceId: string | null
+}
+
 export class TrussStore {
   private readonly db: DatabaseSync
-  private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
-  private pendingEvents?: RuntimeEventEnvelope[]
+  private readonly eventListeners = new Set<EventScope & { listener: EventListener }>()
+  private pendingEvents?: StoredEvent[]
   private readonly pendingSchedules = new Map<string, (runId: string) => void>()
 
   constructor(dbPath: string) {
@@ -57,25 +66,30 @@ export class TrussStore {
     this.db.close()
   }
 
-  onEvent(listener: (envelope: RuntimeEventEnvelope) => void): () => void {
-    this.eventListeners.add(listener)
-    return () => this.eventListeners.delete(listener)
+  onEvent(listener: EventListener, filter: EventScope = {}): () => void {
+    const { runId, workspaceId } = filter
+    for (const entry of this.eventListeners) {
+      if (entry.listener === listener && entry.runId === runId && entry.workspaceId === workspaceId) {
+        return () => this.eventListeners.delete(entry)
+      }
+    }
+    const entry = { listener, runId, workspaceId }
+    this.eventListeners.add(entry)
+    return () => this.eventListeners.delete(entry)
   }
 
-  appendEvent(
-    event: RuntimeEventPayload,
-    scope?: { runId?: string; workspaceId?: string }
-  ): RuntimeEventEnvelope {
-    const envelope = this.insertEvent(event, scope)
-    this.publish(envelope)
-    return envelope
+  appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
+    if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
+    const stored = this.insertEvent(event, scope)
+    this.publish(stored)
+    return stored.envelope
   }
 
   get isPublishing(): boolean {
     return this.pendingEvents !== undefined
   }
 
-  private publish(...events: RuntimeEventEnvelope[]): void {
+  private publish(...events: StoredEvent[]): void {
     // A listener can commit another batch before the current batch finishes.
     if (this.pendingEvents) {
       this.pendingEvents.push(...events)
@@ -84,10 +98,12 @@ export class TrussStore {
     this.pendingEvents = events
     const errors: unknown[] = []
     try {
-      for (const event of events) {
-        for (const listener of this.eventListeners) {
+      for (const stored of events) {
+        for (const { listener, runId, workspaceId } of this.eventListeners) {
+          if (runId !== undefined && runId !== stored.runId) continue
+          if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
           try {
-            listener(event)
+            listener(stored.envelope)
           } catch (error) {
             errors.push(error)
           }
@@ -103,10 +119,7 @@ export class TrussStore {
     if (errors.length) throw errors[0]
   }
 
-  private insertEvent(
-    event: RuntimeEventPayload,
-    scope?: { runId?: string; workspaceId?: string }
-  ): RuntimeEventEnvelope {
+  private insertEvent(event: RuntimeEventPayload, scope?: EventScope): StoredEvent {
     const ts = Date.now()
     const runId = scope?.runId ?? ('runId' in event ? event.runId : 'gate' in event ? event.gate.runId : 'artifact' in event ? event.artifact.runId : 'message' in event ? event.message.runId : null)
     const workspaceId =
@@ -123,9 +136,9 @@ export class TrussStore {
     const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
     if (!res.changes) throw new Error(`Cannot record ${event.type}`)
     return {
-      seq: Number(res.lastInsertRowid),
-      ts,
-      event
+      envelope: { seq: Number(res.lastInsertRowid), ts, event },
+      runId,
+      workspaceId
     }
   }
 
@@ -365,6 +378,24 @@ export class TrussStore {
       .get(runId, taskId) as { gate_meta_json: string } | undefined
     if (!row) return {}
     return JSON.parse(row.gate_meta_json) as InternalTaskMeta
+  }
+
+  transitionPendingTask(
+    runId: string,
+    taskId: string,
+    status: 'ready' | 'cancelled',
+    error: string | null = null
+  ): TaskRecord | undefined {
+    // An event listener can reenter scheduling before this pass reaches the task.
+    const row = this.db
+      .prepare(
+        `UPDATE tasks SET status = ?, error = ?, updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND status = 'pending'
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+         RETURNING *`
+      )
+      .get(status, error, new Date().toISOString(), runId, taskId)
+    return row && this.mapTask(row)
   }
 
   listTasksForRun(runId: string): TaskRecord[] {
@@ -717,7 +748,7 @@ export class TrussStore {
     const gate = this.getGate(input.gateId)
     if (gate.status !== 'open') return replay(gate)
 
-    const events: RuntimeEventEnvelope[] = []
+    const events: StoredEvent[] = []
     let resolved: GateRecord
     this.db.exec('BEGIN')
     try {
