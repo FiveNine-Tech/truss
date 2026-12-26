@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type {
   Artifact,
-  GateDecision,
   GateRecord,
+  RpcParamsOutput,
   RunRecord,
   TaskRecord,
   TaskSpec,
@@ -127,71 +127,10 @@ export class TrussOrchestrator {
     return { delivered: true }
   }
 
-  resolveGate(input: {
-    gateId: string
-    decision: GateDecision
-    feedback?: string
-    resolvedBy: string
-  }): GateRecord {
-    const resolved = this.store.resolveGateRecord(input)
-    const run = this.store.getRun(resolved.runId)
-    this.store.appendEvent(
-      { type: 'gate.resolved', gate: resolved },
-      { runId: run.id, workspaceId: run.workspaceId }
-    )
-
-    const task = this.store.getTask(resolved.runId, resolved.taskId)
-
-    if (resolved.phase === 'before') {
-      if (input.decision === 'approve') {
-        this.store.updateTask(run.id, task.taskId, { status: 'ready' })
-      } else if (input.decision === 'revise') {
-        const nextInput = {
-          ...task.input,
-          ...(input.feedback ? { _revisionFeedback: input.feedback } : {})
-        }
-        this.store.updateTask(run.id, task.taskId, { status: 'ready', input: nextInput })
-      } else {
-        const reason = input.feedback ?? 'Rejected at pre-execution gate'
-        this.store.updateTask(run.id, task.taskId, { status: 'cancelled', error: reason })
-        this.store.appendEvent(
-          { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'cancelled', error: reason },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      }
-    } else {
-      if (input.decision === 'approve') {
-        this.store.updateTask(run.id, task.taskId, { status: 'succeeded' })
-        this.store.appendEvent(
-          {
-            type: 'task.status',
-            runId: run.id,
-            taskId: task.taskId,
-            status: 'succeeded',
-            nodeId: task.assignedNodeId,
-            dispatchId: task.currentDispatchId,
-            summary: task.summary
-          },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      } else if (input.decision === 'revise') {
-        const nextInput = {
-          ...task.input,
-          ...(input.feedback ? { _revisionFeedback: input.feedback } : {})
-        }
-        this.store.updateTask(run.id, task.taskId, { status: 'ready', input: nextInput })
-      } else {
-        const reason = input.feedback ?? 'Rejected at review gate'
-        this.store.updateTask(run.id, task.taskId, { status: 'failed', error: reason })
-        this.store.appendEvent(
-          { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'failed', error: reason },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      }
-    }
-
-    void this.scheduleRun(run.id)
-    return resolved
+  resolveGate(input: RpcParamsOutput<'gate.resolve'>): GateRecord {
+    return this.store.resolveGateRecord(input, (runId) => {
+      void this.scheduleRun(runId)
+    })
   }
 
   async close(): Promise<void> {

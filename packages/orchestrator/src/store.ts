@@ -9,6 +9,7 @@ import type {
   GateRecord,
   GateStatus,
   MailMessage,
+  RpcParamsOutput,
   RunRecord,
   RunStatus,
   RuntimeEventEnvelope,
@@ -28,9 +29,11 @@ export interface InternalTaskMeta {
 export class TrussStore {
   private readonly db: DatabaseSync
   private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
+  private publishing?: RuntimeEventEnvelope[]
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath)
+    // A concurrent resolver may briefly hold the write lock during a claim or dispatch.
+    this.db = new DatabaseSync(dbPath, { timeout: 1000 })
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;')
     }
@@ -51,6 +54,31 @@ export class TrussStore {
     event: RuntimeEventPayload,
     scope?: { runId?: string; workspaceId?: string }
   ): RuntimeEventEnvelope {
+    const envelope = this.insertEvent(event, scope)
+    this.publishEvents([envelope])
+    return envelope
+  }
+
+  private publishEvents(events: RuntimeEventEnvelope[]): void {
+    // A listener can append another event while a committed batch is being delivered.
+    if (this.publishing) {
+      this.publishing.push(...events)
+      return
+    }
+    this.publishing = events
+    try {
+      for (const event of events) {
+        for (const listener of this.eventListeners) listener(event)
+      }
+    } finally {
+      this.publishing = undefined
+    }
+  }
+
+  private insertEvent(
+    event: RuntimeEventPayload,
+    scope?: { runId?: string; workspaceId?: string }
+  ): RuntimeEventEnvelope {
     const ts = Date.now()
     const runId = scope?.runId ?? ('runId' in event ? event.runId : 'gate' in event ? event.gate.runId : 'artifact' in event ? event.artifact.runId : 'message' in event ? event.message.runId : null)
     const workspaceId =
@@ -65,15 +93,12 @@ export class TrussStore {
       `INSERT INTO events (ts, run_id, workspace_id, payload_json) VALUES (?, ?, ?, ?)`
     )
     const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
-    const envelope: RuntimeEventEnvelope = {
+    if (!res.changes) throw new Error('Event was not inserted')
+    return {
       seq: Number(res.lastInsertRowid),
       ts,
       event
     }
-    for (const listener of this.eventListeners) {
-      listener(envelope)
-    }
-    return envelope
   }
 
   listEvents(filter: {
@@ -505,28 +530,148 @@ export class TrussStore {
     return rows.map((r) => this.mapGate(r))
   }
 
-  resolveGateRecord(input: {
-    gateId: string
-    decision: GateDecision
-    feedback?: string
-    resolvedBy: string
-  }): GateRecord {
-    const gate = this.getGate(input.gateId)
-    if (gate.status !== 'open') {
-      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is already ${gate.status}`)
-    }
+  resolveGateRecord(
+    input: RpcParamsOutput<'gate.resolve'>,
+    onApplied?: (runId: string) => void
+  ): GateRecord {
     const statusMap: Record<GateDecision, GateStatus> = {
       approve: 'approved',
       reject: 'rejected',
       revise: 'revised'
     }
-    const now = new Date().toISOString()
-    this.db
-      .prepare(
-        `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`
-      )
-      .run(statusMap[input.decision], input.feedback ?? null, input.resolvedBy, now, gate.id)
-    return this.getGate(gate.id)
+    const status = statusMap[input.decision]
+    const feedback = input.feedback ?? null
+    const replay = (gate: GateRecord) => {
+      if (gate.status === status && gate.feedback === feedback && gate.resolvedBy === input.resolvedBy) {
+        return gate
+      }
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is already ${gate.status}`)
+    }
+
+    // Replays need no writer lock. Only the conditional write can claim an open gate.
+    const gate = this.getGate(input.gateId)
+    if (gate.status !== 'open') return replay(gate)
+
+    const events: RuntimeEventEnvelope[] = []
+    let resolved: GateRecord
+    this.db.exec('BEGIN')
+    try {
+      const row = this.db.prepare(
+        `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ? AND status = 'open' RETURNING *`
+      ).get(status, feedback, input.resolvedBy, new Date().toISOString(), gate.id)
+      if (!row) {
+        this.db.exec('ROLLBACK')
+        return replay(this.getGate(gate.id))
+      }
+
+      resolved = this.mapGate(row)
+      const { runId, taskId } = resolved
+      const task = this.getTask(runId, taskId)
+      const workspaceId = this.checkCurrentGate(resolved, task)
+      const scope = { runId, workspaceId }
+      const taskEvent = this.applyGateDecision(resolved, task)
+      events.push(this.insertEvent({ type: 'gate.resolved', gate: resolved }, scope))
+      if (taskEvent) events.push(this.insertEvent(taskEvent, scope))
+      this.db.exec('COMMIT')
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      throw error
+    }
+
+    try {
+      this.publishEvents(events)
+    } finally {
+      onApplied?.(resolved.runId)
+    }
+    return resolved
+  }
+
+  private checkCurrentGate(gate: GateRecord, task: TaskRecord): string {
+    const { runId, taskId, phase } = gate
+    const meta = this.getTaskGateMeta(runId, taskId)
+    const waiting =
+      (phase === 'before' && meta.gateBefore && task.status === 'awaiting_gate') ||
+      (phase === 'after' && meta.gateAfter && task.status === 'review_gate')
+    // Include resolved gates when checking recency so an old duplicate never becomes current.
+    const current = this.db.prepare(
+      `SELECT r.workspace_id, g.id
+       FROM gates g JOIN runs r ON r.id = g.run_id
+       WHERE g.run_id = ? AND g.task_id = ? AND r.status = 'running'
+       ORDER BY g.rowid DESC LIMIT 1`
+    ).get(runId, taskId)
+    if (!waiting || current?.id !== gate.id) {
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is no longer current`)
+    }
+    if (!this.matchesGateAttempt(gate, task)) {
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} belongs to a different attempt`)
+    }
+    // An older open gate would prevent the scheduler from opening the revised request.
+    if (phase === 'before' && gate.status === 'revised') {
+      const duplicate = this.db.prepare(
+        `SELECT 1 FROM gates WHERE run_id = ? AND task_id = ? AND phase = 'before' AND status = 'open'`
+      ).get(runId, taskId)
+      if (duplicate) {
+        throw new TrussRpcError('CONFLICT', 'Cannot revise while another before gate is open')
+      }
+    }
+    return String(current.workspace_id)
+  }
+
+  private matchesGateAttempt(gate: GateRecord, task: TaskRecord): boolean {
+    // Retries and review revisions reuse the original pre-execution approval.
+    if (gate.phase === 'before') return task.attempts === 0 && task.currentDispatchId === null
+    if (!task.currentDispatchId || task.attempts === 0) return false
+
+    // A synchronous worker can open review before startDispatch returns to record the dispatch.
+    const dispatch = this.db.prepare(
+      `SELECT run_id, task_id, attempt FROM dispatches WHERE id = ?`
+    ).get(task.currentDispatchId)
+    if (dispatch && (
+      dispatch.run_id !== gate.runId ||
+      dispatch.task_id !== gate.taskId ||
+      dispatch.attempt !== task.attempts
+    )) return false
+
+    // The review status preceding gate.opened carries the dispatch ID omitted from GateRecord.
+    const review = this.db.prepare(
+      `SELECT json_extract(payload_json, '$.dispatchId') AS dispatch_id FROM events
+       WHERE run_id = ? AND json_extract(payload_json, '$.taskId') = ?
+         AND json_extract(payload_json, '$.type') = 'task.status'
+         AND json_extract(payload_json, '$.status') = 'review_gate'
+         AND seq < (SELECT seq FROM events WHERE run_id = ?
+                    AND json_extract(payload_json, '$.type') = 'gate.opened'
+                    AND json_extract(payload_json, '$.gate.id') = ?
+                    ORDER BY seq DESC LIMIT 1)
+       ORDER BY seq DESC LIMIT 1`
+    ).get(gate.runId, gate.taskId, gate.runId, gate.id)
+    return review?.dispatch_id === task.currentDispatchId
+  }
+
+  private applyGateDecision(gate: GateRecord, task: TaskRecord): RuntimeEventPayload | undefined {
+    const { runId, taskId, feedback } = gate
+    const before = gate.phase === 'before'
+    let status: TaskStatus = 'ready'
+    let error: string | undefined
+    let input: TaskRecord['input'] | undefined
+    if (gate.status === 'rejected') {
+      status = before ? 'cancelled' : 'failed'
+      error = feedback ?? (before ? 'Rejected at pre-execution gate' : 'Rejected at review gate')
+    } else if (gate.status === 'approved' && !before) {
+      status = 'succeeded'
+    } else if (gate.status === 'revised' && feedback) {
+      input = { ...task.input, _revisionFeedback: feedback }
+    }
+    const updated = this.updateTask(runId, taskId, { status, error, input })
+    if (updated.status !== status) throw new Error('Gate task was not updated')
+    if (status === 'ready') return
+    if (status === 'succeeded') {
+      return {
+        type: 'task.status', runId, taskId, status,
+        nodeId: task.assignedNodeId, dispatchId: task.currentDispatchId, summary: task.summary
+      }
+    }
+    return { type: 'task.status', runId, taskId, status, error }
   }
 
   // --- Artifacts & Annotations ---
