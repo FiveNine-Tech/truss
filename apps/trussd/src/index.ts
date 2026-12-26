@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
-  createMockWorkersPlugin, removeManagedLocalTokenFile, TrussRuntime, writeLocalTokenFile
+  createMockWorkersPlugin, parsePeerTokens, readPeerTokensFile, removeManagedLocalTokenFile, TrussRuntime,
+  writeLocalTokenFile
 } from '@truss/runtime'
 
 const rawArgs = process.argv.slice(2)
@@ -19,6 +20,7 @@ const { values } = parseArgs({
     port: { type: 'string', default: '7420' },
     socket: { type: 'string' },
     token: { type: 'string' },
+    'peer-tokens-file': { type: 'string' },
     'data-dir': { type: 'string' },
     capability: { type: 'string', multiple: true, default: [] },
     'mock-workers': { type: 'boolean', default: false },
@@ -38,6 +40,9 @@ Options:
   --port <port>           WebSocket port, 0 for ephemeral (default: 7420)
   --socket <path>         Optional Unix domain socket / named pipe path
   --token <secret>        Auth token (env: TRUSS_TOKEN; auto-generated if omitted)
+  --peer-tokens-file <path>
+                          Owner-only peer compute tokens file, one per line
+                          (env: TRUSS_PEER_TOKENS_FILE or TRUSS_PEER_TOKENS)
   --data-dir <dir>        Data directory for identity, SQLite DB & generated token (ephemeral if omitted)
   --capability <tag>      Advertise a node capability (repeatable, e.g. --capability gpu:a100)
   --mock-workers          Register built-in mock workers for testing & demos
@@ -53,6 +58,37 @@ if (configuredToken !== undefined && configuredToken.length === 0) {
 }
 const generatedToken = configuredToken === undefined
 const token = configuredToken ?? randomBytes(24).toString('base64url')
+
+const peerTokensFile = values['peer-tokens-file'] ?? process.env.TRUSS_PEER_TOKENS_FILE
+const inlinePeerTokens = process.env.TRUSS_PEER_TOKENS
+if (peerTokensFile !== undefined && peerTokensFile.length === 0) {
+  console.error('Error: --peer-tokens-file (or TRUSS_PEER_TOKENS_FILE) must not be empty.')
+  process.exit(1)
+}
+if (peerTokensFile !== undefined && inlinePeerTokens !== undefined) {
+  console.error('Error: configure either peer tokens file or TRUSS_PEER_TOKENS, not both.')
+  process.exit(1)
+}
+let peerTokens: string[] | undefined
+if (peerTokensFile !== undefined || inlinePeerTokens !== undefined) {
+  try {
+    if (peerTokensFile !== undefined) {
+      peerTokens = readPeerTokensFile(peerTokensFile)
+    } else {
+      if (inlinePeerTokens === undefined || inlinePeerTokens.length === 0) {
+        throw new Error('Invalid peer tokens: expected one or more non-empty tokens')
+      }
+      const separated = inlinePeerTokens.includes('\n')
+        ? inlinePeerTokens
+        : inlinePeerTokens.replaceAll(',', '\n')
+      peerTokens = parsePeerTokens(separated)
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Invalid peer tokens configuration'
+    console.error(`Error: ${message}`)
+    process.exit(1)
+  }
+}
 const port = Number(values.port)
 const dataDir = values['data-dir'] && values['data-dir'] !== ':memory:' ? values['data-dir'] : undefined
 
@@ -65,6 +101,7 @@ const runtime = new TrussRuntime({
 
 const server = await runtime.listen({
   token,
+  ...(peerTokens !== undefined ? { peerTokens } : {}),
   ws: { host: values.host, port },
   ...(values.socket ? { socketPath: values.socket } : {})
 })

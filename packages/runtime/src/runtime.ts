@@ -336,10 +336,16 @@ export class TrussRuntime {
     if (this.server) {
       throw new TrussRpcError('CONFLICT', 'Runtime RPC server is already listening')
     }
-    const server = new TrussRpcServer({
-      ...options,
-      handlers: this.createRpcHandlers()
-    })
+    let server: TrussRpcServer
+    try {
+      server = new TrussRpcServer({
+        ...options,
+        handlers: this.createRpcHandlers()
+      })
+    } catch (error) {
+      await this.close()
+      throw error
+    }
     this.server = server
     try {
       this.starting = server.start()
