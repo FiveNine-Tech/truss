@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { TrussRpcError } from '@truss/sdk'
-import type { Artifact, RuntimeEventEnvelope } from '@truss/protocol'
+import type { Artifact, RunRecord, RuntimeEventEnvelope } from '@truss/protocol'
 import { StageClient } from './client.js'
 import {
   serializeShotList,
@@ -50,6 +50,25 @@ interface StartRecord {
   dispatchId: string
   ts: number
 }
+
+type ScenarioName = 'happy' | 'reject' | 'cancel' | 'malformed'
+
+interface ScenarioReceipt {
+  kind: 'stage.shot-list-review.receipt'
+  version: 1
+  scenario: ScenarioName
+  runId: string
+  terminalStatus: 'succeeded' | 'failed' | 'cancelled'
+  taskStatuses: { normalize: string; export: string }
+  attempts: { normalize: number; export: number }
+  normalizeStarts: number
+  exportStarts: number
+  activeHandles: number
+  challenge: string | null
+}
+
+const RECEIPT_KIND = 'stage.shot-list-review.receipt' as const
+const ALL_SCENARIOS: readonly ScenarioName[] = ['happy', 'reject', 'cancel', 'malformed']
 
 function startHost(dataDir: string, token: string): Promise<HostProcess> {
   const child = spawn(
@@ -317,6 +336,35 @@ function countStarts(workspaceDir: string, taskId: string): number {
   return readStarts(workspaceDir).filter((record) => record.taskId === taskId).length
 }
 
+function buildReceipt(
+  scenario: ScenarioName,
+  runId: string,
+  finalRun: RunRecord,
+  workspaceDir: string,
+  activeHandles: number,
+  challenge: string | null
+): ScenarioReceipt {
+  assert.equal(finalRun.id, runId)
+  if (finalRun.status === 'running') throw new Error('Final run is still running')
+  assert.equal(finalRun.tasks.length, 2)
+  const normalize = finalRun.tasks.find((task) => task.taskId === 'normalize')
+  const exporter = finalRun.tasks.find((task) => task.taskId === 'export')
+  if (!normalize || !exporter) throw new Error('Final run is missing a Stage task')
+  return {
+    kind: RECEIPT_KIND,
+    version: 1,
+    scenario,
+    runId: finalRun.id,
+    terminalStatus: finalRun.status,
+    taskStatuses: { normalize: normalize.status, export: exporter.status },
+    attempts: { normalize: normalize.attempts, export: exporter.attempts },
+    normalizeStarts: countStarts(workspaceDir, 'normalize'),
+    exportStarts: countStarts(workspaceDir, 'export'),
+    activeHandles,
+    challenge
+  }
+}
+
 function expectedShotList(duration2: number): ShotListPayload {
   return {
     schema: 'stage.shot-list.v1',
@@ -359,17 +407,19 @@ function makeTempRoot(): string {
   return root
 }
 
-async function happyPath(): Promise<void> {
+async function happyPath(challenge: string | null): Promise<ScenarioReceipt> {
   const root = makeTempRoot()
   const workspaceDir = await createWorkspaceDir(root, fixturePath)
   const dataDir = join(root, 'data')
   const token = `stage-${Math.random().toString(36).slice(2)}-${Date.now()}`
   let host1: HostProcess | undefined
   let host2: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let activeHandles = 0
   try {
     host1 = await startHost(dataDir, token)
     assertStageHost(host1, token)
-    let runId: string
+    let runId = ''
     let gate1Id: string
     let gate2Id: string
     let v1: Artifact
@@ -450,7 +500,7 @@ async function happyPath(): Promise<void> {
       }
     }
 
-    await stopHost(host1, dataDir, 'first')
+    activeHandles += (await stopHost(host1, dataDir, 'first')).activeHandles
 
     host2 = await startHost(dataDir, token)
     assertStageHost(host2, token, host1.ready)
@@ -497,10 +547,11 @@ async function happyPath(): Promise<void> {
         assert.equal(approved.status, 'approved')
         await events.done
 
-        const finalRun = await client.run(runId)
-        assert.equal(finalRun.status, 'succeeded')
+        const currentRun = await client.run(runId)
+        finalRun = currentRun
+        assert.equal(currentRun.status, 'succeeded')
         assert.deepEqual(
-          finalRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+          currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
           [
             ['normalize', 'succeeded', 2],
             ['export', 'succeeded', 1]
@@ -565,7 +616,10 @@ async function happyPath(): Promise<void> {
       }
     }
 
-    await stopHost(host2, dataDir, 'restarted')
+    activeHandles += (await stopHost(host2, dataDir, 'restarted')).activeHandles
+    if (!finalRun) throw new Error('Happy path did not read the final run')
+    assert.match(runId, /^run_/)
+    return buildReceipt('happy', runId, finalRun, workspaceDir, activeHandles, challenge)
   } finally {
     await killHost(host2)
     await killHost(host1)
@@ -573,12 +627,14 @@ async function happyPath(): Promise<void> {
   }
 }
 
-async function rejectionPath(): Promise<void> {
+async function rejectionPath(challenge: string | null): Promise<ScenarioReceipt> {
   const root = makeTempRoot()
   const workspaceDir = await createWorkspaceDir(root, fixturePath)
   const dataDir = join(root, 'data')
   const token = `stage-reject-${Date.now()}`
   let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let rejectionRunId = ''
   try {
     host = await startHost(dataDir, token)
     assertStageHost(host, token)
@@ -602,10 +658,11 @@ async function rejectionPath(): Promise<void> {
       const rejected = await client.rejectGate(gateId, 'Reject this shot list')
       assert.equal(rejected.status, 'rejected')
       await events.done
-      const finalRun = await client.run(run.id)
-      assert.equal(finalRun.status, 'failed')
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'failed')
       assert.deepEqual(
-        finalRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
         [
           ['normalize', 'failed', 1],
           ['export', 'cancelled', 0]
@@ -614,22 +671,28 @@ async function rejectionPath(): Promise<void> {
       assert.equal(countStarts(workspaceDir, 'export'), 0)
       assert.equal(artifactByTask(await client.listArtifacts(run.id), 'export').length, 0)
       await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      rejectionRunId = run.id
     } finally {
       await client.close()
     }
-    await stopHost(host, dataDir, 'rejection')
+    const shutdown = await stopHost(host, dataDir, 'rejection')
+    if (!finalRun) throw new Error('Rejection path did not read the final run')
+    return buildReceipt('reject', rejectionRunId, finalRun, workspaceDir, shutdown.activeHandles, challenge)
   } finally {
     await killHost(host)
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-async function cancellationPath(): Promise<void> {
+async function cancellationPath(challenge: string | null): Promise<ScenarioReceipt> {
   const root = makeTempRoot()
   const workspaceDir = await createWorkspaceDir(root, fixturePath)
   const dataDir = join(root, 'data')
   const token = `stage-cancel-${Date.now()}`
   let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let cancellationRunId = ''
   try {
     host = await startHost(dataDir, token)
     assertStageHost(host, token)
@@ -661,28 +724,41 @@ async function cancellationPath(): Promise<void> {
       }
       assert(conflict instanceof TrussRpcError)
       assert.equal(conflict.code, 'CONFLICT')
-      const finalRun = await client.run(run.id)
-      assert.equal(finalRun.status, 'cancelled')
-      assert(finalRun.tasks.every((task) => task.status === 'cancelled'))
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'cancelled')
+      assert.deepEqual(
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        [
+          ['normalize', 'cancelled', 1],
+          ['export', 'cancelled', 0]
+        ]
+      )
       assert.equal(countStarts(workspaceDir, 'export'), 0)
       assert.equal(artifactByTask(await client.listArtifacts(run.id), 'export').length, 0)
       await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      cancellationRunId = run.id
     } finally {
       await client.close()
     }
-    await stopHost(host, dataDir, 'cancellation')
+    const shutdown = await stopHost(host, dataDir, 'cancellation')
+    if (!finalRun) throw new Error('Cancellation path did not read the final run')
+    return buildReceipt('cancel', cancellationRunId, finalRun, workspaceDir, shutdown.activeHandles, challenge)
   } finally {
     await killHost(host)
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-async function malformedPath(): Promise<void> {
+async function malformedPath(challenge: string | null): Promise<ScenarioReceipt> {
   const root = makeTempRoot()
   const workspaceDir = await createWorkspaceDir(root, malformedFixturePath)
   const dataDir = join(root, 'data')
   const token = `stage-malformed-${Date.now()}`
   let host: HostProcess | undefined
+  let finalRun: RunRecord | undefined
+  let malformedRunId = ''
   try {
     host = await startHost(dataDir, token)
     assertStageHost(host, token)
@@ -700,59 +776,73 @@ async function malformedPath(): Promise<void> {
           envelope.event.type === 'run.status' && envelope.event.status === 'failed'
       )
       await events.done
-      const finalRun = await client.run(run.id)
-      assert.equal(finalRun.status, 'failed')
+      const currentRun = await client.run(run.id)
+      finalRun = currentRun
+      assert.equal(currentRun.status, 'failed')
       assert.deepEqual(
-        finalRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
+        currentRun.tasks.map((task) => [task.taskId, task.status, task.attempts]),
         [
           ['normalize', 'failed', 1],
           ['export', 'cancelled', 0]
         ]
       )
-      assert.match(finalRun.tasks[0]!.error ?? '', /INVALID_CSV/)
+      assert.match(currentRun.tasks[0]!.error ?? '', /INVALID_CSV/)
       assert.equal(countStarts(workspaceDir, 'export'), 0)
       assert.equal(countStarts(workspaceDir, 'normalize'), 1)
       assert.equal((await client.listArtifacts(run.id)).length, 0)
       assert.equal((await client.openGates(run.id)).length, 0)
       await verifyEventLog(client, run.id, events.events)
+      assert.match(run.id, /^run_/)
+      malformedRunId = run.id
     } finally {
       await client.close()
     }
-    await stopHost(host, dataDir, 'malformed')
+    const shutdown = await stopHost(host, dataDir, 'malformed')
+    if (!finalRun) throw new Error('Malformed path did not read the final run')
+    return buildReceipt('malformed', malformedRunId, finalRun, workspaceDir, shutdown.activeHandles, challenge)
   } finally {
     await killHost(host)
     rmSync(root, { recursive: true, force: true })
   }
 }
 
+async function runScenarioPath(
+  scenario: string,
+  challenge: string | null
+): Promise<ScenarioReceipt> {
+  let receipt: ScenarioReceipt | undefined
+  switch (scenario) {
+    case 'happy':
+      receipt = await happyPath(challenge)
+      break
+    case 'reject':
+      receipt = await rejectionPath(challenge)
+      break
+    case 'cancel':
+      receipt = await cancellationPath(challenge)
+      break
+    case 'malformed':
+      receipt = await malformedPath(challenge)
+      break
+    default:
+      throw new Error(`Unknown scenario: ${scenario}`)
+  }
+  if (!receipt) throw new Error(`Scenario ${scenario} did not produce a receipt`)
+  assert.equal(receipt.scenario, scenario)
+  return receipt
+}
+
 const { values } = parseArgs({
   options: {
-    scenario: { type: 'string', default: 'all' }
+    scenario: { type: 'string', default: 'all' },
+    challenge: { type: 'string' }
   }
 })
 const scenario = values.scenario ?? 'all'
+const challenge = values.challenge ?? null
+const selected: readonly string[] = scenario === 'all' ? ALL_SCENARIOS : [scenario]
 
-switch (scenario) {
-  case 'happy':
-    await happyPath()
-    break
-  case 'reject':
-    await rejectionPath()
-    break
-  case 'cancel':
-    await cancellationPath()
-    break
-  case 'malformed':
-    await malformedPath()
-    break
-  case 'all':
-    await happyPath()
-    await rejectionPath()
-    await cancellationPath()
-    await malformedPath()
-    break
-  default:
-    throw new Error(`Unknown scenario: ${scenario}`)
+for (const name of selected) {
+  const receipt = await runScenarioPath(name, challenge)
+  process.stdout.write(`${JSON.stringify(receipt)}\n`)
 }
-
-console.log(JSON.stringify({ scenario, result: 'passed' }))

@@ -26,7 +26,11 @@ The script cleans and builds the repository, packs the five library archives
 the strict TypeScript compiler in a temporary directory outside the repository,
 and compiles the example there. It runs rejection, cancellation and malformed
 CSV scenarios with zero exports, then runs 20 consecutive happy paths on one
-runner, each with a 10-second timeout excluding installation.
+runner, each with a 10-second timeout excluding installation. Every completed
+scenario emits one structured receipt only after its assertions, host shutdown
+and temporary directory cleanup succeed; the parent validates the scenario, run
+ID, terminal state, attempt counts and export start count and rejects missing,
+duplicate, invalid or mismatched receipts.
 
 Run one compiled scenario directly outside the repository after the script
 installs and compiles it (normally the script removes its temporary directory):

@@ -37,17 +37,22 @@ let closing = false
 async function shutdown(): Promise<void> {
   if (closing) return
   closing = true
-  await runtime.close()
-  mkdirSync(hostDataDir, { recursive: true })
-  writeFileSync(
-    join(hostDataDir, 'stage-host-status.json'),
-    `${JSON.stringify({
-      status: 'stopped',
-      activeHandles: stagePlugin.activeHandleCount(),
-      started: stagePlugin.startedCount()
-    })}\n`
-  )
-  process.exit(0)
+  try {
+    await runtime.close()
+    mkdirSync(hostDataDir, { recursive: true })
+    writeFileSync(
+      join(hostDataDir, 'stage-host-status.json'),
+      `${JSON.stringify({
+        status: 'stopped',
+        activeHandles: stagePlugin.activeHandleCount(),
+        started: stagePlugin.startedCount()
+      })}\n`
+    )
+    process.exitCode = 0
+  } catch (error) {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    process.exitCode = 1
+  }
 }
 
 process.on('SIGINT', () => void shutdown())
