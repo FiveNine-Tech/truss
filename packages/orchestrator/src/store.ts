@@ -400,6 +400,24 @@ export class TrussStore {
     return JSON.parse(row.gate_meta_json) as InternalTaskMeta
   }
 
+  transitionPendingTask(
+    runId: string,
+    taskId: string,
+    status: 'ready' | 'cancelled',
+    error: string | null = null
+  ): TaskRecord | undefined {
+    // An event listener can reenter scheduling before this pass reaches the task.
+    const row = this.db
+      .prepare(
+        `UPDATE tasks SET status = ?, error = ?, updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND status = 'pending'
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+         RETURNING *`
+      )
+      .get(status, error, new Date().toISOString(), runId, taskId)
+    return row && this.mapTask(row)
+  }
+
   listTasksForRun(runId: string): TaskRecord[] {
     const rows = this.db
       .prepare(`SELECT * FROM tasks WHERE run_id = ? ORDER BY rowid ASC`)
