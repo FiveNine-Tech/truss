@@ -1003,7 +1003,11 @@ export class TrussStore {
     const placeholders = taskIds.map(() => '?').join(', ')
     const rows = this.db
       .prepare(
-        `SELECT * FROM artifacts WHERE run_id = ? AND task_id IN (${placeholders}) ORDER BY created_at ASC`
+        `SELECT a.* FROM artifacts a
+         JOIN tasks t ON t.run_id = a.run_id AND t.task_id = a.task_id
+           AND t.current_dispatch_id = a.dispatch_id
+         WHERE a.run_id = ? AND a.task_id IN (${placeholders}) AND t.status = 'succeeded'
+         ORDER BY a.created_at ASC, a.rowid ASC`
       )
       .all(runId, ...taskIds) as Record<string, unknown>[]
     return rows.map((r) => this.mapArtifact(r))
