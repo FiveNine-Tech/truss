@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Command-line interface for inspecting and operating Truss nodes.",
   "license": "MIT",
+  "files": ["dist"],
   "type": "module",
   "bin": {
     "truss": "./dist/index.js"

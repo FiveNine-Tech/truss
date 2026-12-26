@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Domain-agnostic contracts, Zod schemas, RPC catalog, and extension SPI for Truss.",
   "license": "MIT",
+  "files": ["dist"],
   "type": "module",
   "exports": {
     ".": {
