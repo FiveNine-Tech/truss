@@ -2,6 +2,8 @@ import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+const NODE_ID_PATTERN = /^node_[0-9a-f]{8}-[0-9a-f]{3}$/
+
 export interface NodeIdentity {
   nodeId: string
   publicKeyPem: string
@@ -26,6 +28,10 @@ export function loadOrCreateNodeIdentity(dataDir?: string): NodeIdentity {
     return identity
   }
   return generateNodeIdentity()
+}
+
+export function isNodeId(value: string): boolean {
+  return NODE_ID_PATTERN.test(value)
 }
 
 export function generateNodeIdentity(): NodeIdentity {

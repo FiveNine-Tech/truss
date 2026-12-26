@@ -8,6 +8,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcClient, TrussRpcError } from '@truss/transport'
 import type { DispatchStartParams } from '@truss/orchestrator'
+import { isNodeId } from './identity.js'
 
 interface ConnectedPeer {
   record: PeerNode
@@ -22,6 +23,8 @@ export interface FederationCallbacks {
 export class FederationManager {
   private readonly pending = new Map<string, TrussRpcClient>()
   private readonly peers = new Map<string, ConnectedPeer>()
+  // Session-known IDs stay reserved after disconnect or closeAll.
+  private readonly knownNodeIds = new Set<string>()
   private readonly callbacks: FederationCallbacks
 
   constructor(callbacks: FederationCallbacks = {}) {
@@ -93,6 +96,7 @@ export class FederationManager {
       }
     })
 
+    this.knownNodeIds.add(record.nodeId)
     this.peers.set(record.nodeId, { record, client })
     this.callbacks.onPeerConnected?.(record)
     return record
@@ -111,15 +115,22 @@ export class FederationManager {
     return [...this.peers.values()].map((p) => p.record)
   }
 
-  resolvePeer(executorKind: string, target?: TaskTarget): ConnectedPeer | null {
+  resolvePeer(executorKind: string, target?: TaskTarget, localName?: string): ConnectedPeer | null {
     const connected = [...this.peers.values()].filter((p) => p.record.status === 'connected')
 
     const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
-      const exact = connected.find(
-        (p) => p.record.nodeId === target.node || p.record.name === target.node
-      )
-      if (!exact) {
+      const node = target.node
+      let exact = this.peers.get(node)
+      if (!exact && !this.knownNodeIds.has(node) && !isNodeId(node)) {
+        const aliases = connected.filter((peer) => peer.record.name === node)
+        if (aliases.length > 1 || (aliases.length && node === localName)) {
+          throw new TrussRpcError('PEER_UNAVAILABLE', `Ambiguous node name "${node}". Use a node ID.`)
+        }
+        if (node === localName) return null
+        exact = aliases[0]
+      }
+      if (exact?.record.status !== 'connected') {
         throw new TrussRpcError('PEER_UNAVAILABLE', `Requested peer node not connected: ${target.node}`)
       }
       if (!exact.record.executors.includes(executorKind)) {

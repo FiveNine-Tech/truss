@@ -371,3 +371,54 @@ for (const replacement of ['compatible', 'incompatible', 'shutdown']) {
     assert.equal(runtime.federation.resolvePeer('test')?.record.nodeId, expected[0])
   })
 }
+
+test('a failed pending handshake does not reserve its node ID', { timeout: 5000 }, async (t) => {
+  const runtime = new TrussRuntime({ name: 'local' })
+  const token = 'test'
+  const started = new AbortController()
+  const release = new AbortController()
+  let probes = 0
+  const source = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': async () => {
+        probes++
+        if (probes === 1) {
+          started.abort()
+          await once(release.signal, 'abort')
+          return { ...runtime.getNodeInfo(), nodeId: 'ghost', executors: ['test'], protocolVersion: 1 }
+        }
+        return { ...runtime.getNodeInfo(), nodeId: 'other', executors: ['test'], protocolVersion: 2 }
+      }
+    }
+  })
+  const alias = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        ...runtime.getNodeInfo(), nodeId: 'nodeB', name: 'ghost', executors: ['test'], protocolVersion: 1
+      })
+    }
+  })
+  await source.start()
+  await alias.start()
+  t.after(async () => {
+    release.abort()
+    await runtime.close()
+    await source.stop()
+    await alias.stop()
+  })
+
+  const sourceOptions = { url: `ws://127.0.0.1:${source.wsPort}`, token }
+  const old = assert.rejects(runtime.federation.connectPeer(sourceOptions))
+  await once(started.signal, 'abort')
+  await assert.rejects(runtime.federation.connectPeer(sourceOptions), /RPC protocol version/)
+  release.abort()
+  await old
+  assert.deepEqual(runtime.federation.listPeers(), [])
+
+  await runtime.federation.connectPeer({ url: `ws://127.0.0.1:${alias.wsPort}`, token })
+  assert.equal(runtime.federation.resolvePeer('test', { node: 'ghost' })?.record.nodeId, 'nodeB')
+})
