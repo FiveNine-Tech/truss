@@ -95,83 +95,206 @@ truss/
 
 ## Quick Start
 
-### Prerequisites
+Verified on Linux x64 (Ubuntu 26.04.1, Node.js 24.24.0, pnpm 10.34.10) against
+commit `b0b3e34`; CI uses Ubuntu 24.04 with the same Node.js and pnpm versions.
+macOS and Windows were not tested. Requirements: Node.js 24+, pnpm 10+, npm
+registry access for third-party dependencies, and a Unix-like shell for the
+example scripts. `@truss` packages are installed from local archives; this
+repository does not publish them to a registry.
 
-- **Node.js 24+** (uses built-in `node:sqlite`, zero native C++ compilation required)
-- **pnpm 10+**
-
-### Install, Build, and Test
+### Build and test a fresh checkout
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
+pnpm typecheck
 pnpm test
 ```
 
-`pnpm test` runs the test runner checks and compiled `dist/**/*.test.js` files
-in packages and apps. At least one test in the runtime federation suite must
-run. Skips and TODOs do not count. Add `*.test.ts` files under `src/` and
-rebuild before testing. Run `pnpm clean && pnpm build` after removing tests,
-restoring files with old timestamps or finding stale output. Run the demo separately.
+`pnpm test` requires at least one passing test in the runtime federation suite;
+skips and TODOs do not count. Add `*.test.ts` files under `src/` and rebuild
+before testing. Run `pnpm clean && pnpm build` after removing tests, restoring
+files with old timestamps, or finding stale output.
 
-### Run the Cross-Node Federation Demo
-
-Starts two independent headless `trussd` nodes (`local-coordinator` and `remote-gpu-node`), pairs them over WebSocket, submits a 4-task DAG that dispatches parallel workers to the remote node, pauses at a human Decision Gate, approves it, and converges:
+### Run the mock federation demo
 
 ```bash
 pnpm demo:federation
 ```
 
-### Run the Stage Shot-List Review Example
+Starts two `TrussRuntime` nodes in one process on loopback, pairs them over
+WebSocket, and runs a four-task DAG with scripted mock workers, a retry, a
+worker question, an approval gate, and artifacts. It is a deterministic
+demonstration, not a real remote worker, GPU, or multi-host test. Expect
+`Run status: succeeded`, 4 artifacts, and 1 mailbox message.
 
-Packs the five local library archives, installs them outside the monorepo, and runs a strict TypeScript Stage client with a separate trusted host and real file outputs:
+### Verify installed packages and local examples
 
 ```bash
+./scripts/test-installed.mjs
 ./scripts/test-stage-example.mjs
-```
-
-The script checks CSV normalization, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 6500 ms JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/stage-review/README.md`](./examples/stage-review/README.md) for details.
-
-### Run the Beam Parts-List Review Example
-
-Packs the same five local library archives, installs them outside the monorepo, and runs a strict TypeScript Beam client with a separate trusted host and real file outputs:
-
-```bash
 ./scripts/test-beam-example.mjs
 ```
 
-The script checks four-part CSV validation, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 20-unit JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/beam-review/README.md`](./examples/beam-review/README.md) for details.
+Each script cleans and builds the workspace, packs local archives, installs
+them outside the repository without workspace links, compiles strict TypeScript
+consumers, and removes its temporary installation. `@truss` registry access is
+blocked; npm still needs registry access for third-party dependencies. See
+[installed packages](docs/installed-packages.md),
+[Stage review](examples/stage-review/README.md), and
+[Beam review](examples/beam-review/README.md). Stage and Beam are local
+single-host file workflows with deterministic workers, not remote or paid
+workloads.
 
-### Run a Standalone `trussd` Node & Query via CLI
+### Run a standalone node and query it with the CLI
 
-Pass the auth token explicitly with `--token` / `TRUSS_TOKEN`, or omit it to let
-`trussd` generate one. A generated token is written to an owner-only `token`
-file in the data directory (or a private temporary directory for an ephemeral
-node), and the readiness JSON reports its path as `tokenFile`. Each handoff
-file is written to an exclusive temporary file and published by atomic rename;
-the token and metadata pair is not a single atomic transaction. Managed files
-rotate on restart, while collisions or links at the token path are rejected
-without modifying them. Rollback fallback stages the previous file privately
-and publishes it with an exclusive link when rename fails. If restoration is
-incomplete, startup fails with a credential-free diagnostic and retains paired
-recovery backups instead of publishing a lone token. Hard kills or power loss
-can leave temporary or recovery files behind. Readiness, logs, connection output and errors never
-include the token value. New data directories are created `0700` and handoff
-files `0600`; existing directories keep their permissions. Local file modes
-apply on POSIX; Windows relies on local ACLs and was not tested, and explicit
-command-line tokens can remain visible to local process listings.
+Requires Bash. Paste this whole block as one command after the build above. It
+runs in an isolated `bash --noprofile --norc` child, so options, `umask`, traps,
+variables and failures do not affect the parent shell, and cleanup runs when the
+child exits before the next prompt. The child starts an ephemeral in-memory
+loopback node in a new private temporary directory, waits up to 10 seconds for
+its readiness JSON, validates the loopback URL and generated token handoff,
+runs the CLI with the generated token, then stops and reaps the node and removes
+only that exact directory. It ignores inherited `TRUSS_TOKEN` and `TRUSS_URL`
+and clears inherited `TRUSS_PEER_TOKENS` and `TRUSS_PEER_TOKENS_FILE` inside the
+child, so the disposable mock node never inherits compute credentials or reads a
+parent peer-tokens file; the parent environment is unchanged. It never prints a
+token and exits before running the CLI if creation, readiness or validation
+fails. Failure paths print only a fixed safe diagnostic; cleanup
+bounds child termination before removing that exact directory:
 
 ```bash
-# Terminal 1: start a headless node with built-in mock workers enabled
-# Omit --token to receive a generated token through the readiness tokenFile path.
-pnpm --filter @truss/trussd start -- --name local-node --port 7420 --data-dir .truss/node --mock-workers
+bash --noprofile --norc <<'BASH'
+set -euo pipefail
+MODE="${TRUSS_MODE:-generated}"
+unset TRUSS_PEER_TOKENS TRUSS_PEER_TOKENS_FILE
+if [ "$MODE" = explicit ]; then
+  if [ -z "${TRUSS_TOKEN:-}" ]; then
+    read -rsp 'Synthetic TRUSS_TOKEN: ' TRUSS_TOKEN < /dev/tty || { printf '\nQuick start failed\n' >&2; exit 1; }
+    echo >&2
+  fi
+  export TRUSS_TOKEN
+elif [ "$MODE" = generated ]; then
+  unset TRUSS_TOKEN
+else
+  echo 'Quick start failed' >&2
+  exit 1
+fi
+umask 077
+DEMO_TMP="$(mktemp -d "${TMPDIR:-/tmp}/truss-quickstart.XXXXXX" 2>/dev/null)" || { echo 'Quick start failed' >&2; exit 1; }
+[ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ] && [ -z "$(ls -A -- "$DEMO_TMP" 2>/dev/null)" ] || { echo 'Quick start failed' >&2; exit 1; }
+DEMO_PID=""
+cleanup() {
+  status=$?
+  if [ -n "$DEMO_PID" ]; then
+    kill -TERM "$DEMO_PID" 2>/dev/null || true
+    for ((i = 0; i < 30; i++)); do
+      kill -0 "$DEMO_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$DEMO_PID" 2>/dev/null; then
+      kill -KILL "$DEMO_PID" 2>/dev/null || true
+    fi
+    wait "$DEMO_PID" 2>/dev/null || status=1
+  fi
+  if [ -n "$DEMO_TMP" ] && [ -d "$DEMO_TMP" ] && [ ! -L "$DEMO_TMP" ]; then
+    rm -rf -- "$DEMO_TMP" 2>/dev/null || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$MODE" = generated ]; then
+  env -u TRUSS_TOKEN TMPDIR="$DEMO_TMP" node apps/trussd/dist/index.js \
+    --name local-node --host 127.0.0.1 --port 0 --mock-workers \
+    >"$DEMO_TMP/ready.json" 2>"$DEMO_TMP/daemon.log" &
+else
+  TMPDIR="$DEMO_TMP" node apps/trussd/dist/index.js \
+    --name local-node --host 127.0.0.1 --port 0 --mock-workers \
+    >"$DEMO_TMP/ready.json" 2>"$DEMO_TMP/daemon.log" &
+fi
+DEMO_PID=$!
+node --input-type=module - "$DEMO_TMP" "$DEMO_TMP/ready.json" "$DEMO_TMP/daemon.log" "$DEMO_PID" "$MODE" <<'NODE'
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 
-# Terminal 2: read the generated token file from the data directory
-TRUSS_TOKEN="$(cat .truss/node/token)" pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
-
-# Explicit tokens remain available through --token or TRUSS_TOKEN
-TRUSS_TOKEN=dev-secret pnpm --filter @truss/cli start -- node info --url ws://127.0.0.1:7420
+const [tmpArg, readyPath, logPath, pidArg, mode] = process.argv.slice(2)
+const pid = Number(pidArg)
+const root = fs.realpathSync(tmpArg)
+const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+try {
+  const deadline = Date.now() + 10_000
+  let ready
+  while (!ready) {
+    if (!alive()) throw new Error('daemon exited before readiness')
+    if (Date.now() > deadline) throw new Error('readiness timed out')
+    const text = fs.existsSync(readyPath) ? fs.readFileSync(readyPath, 'utf8') : ''
+    if (text.trimEnd().endsWith('}')) ready = JSON.parse(text)
+    else await sleep(50)
+  }
+  const match = typeof ready.wsUrl === 'string' && /^ws:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(ready.wsUrl)
+  if (!match || Number(match[1]) > 65535) throw new Error('unexpected readiness URL')
+  if (typeof ready.nodeId !== 'string') throw new Error('incomplete readiness')
+  let token
+  if (mode === 'explicit') {
+    if (!process.env.TRUSS_TOKEN || Object.hasOwn(ready, 'tokenFile') || Object.hasOwn(ready, 'token')) {
+      throw new Error('unexpected explicit-token handoff')
+    }
+    token = process.env.TRUSS_TOKEN
+  } else {
+    if (typeof ready.tokenFile !== 'string') throw new Error('missing tokenFile')
+    const tokenDir = fs.realpathSync(path.dirname(ready.tokenFile))
+    const dirStat = fs.lstatSync(tokenDir)
+    const tokenStat = fs.lstatSync(ready.tokenFile)
+    if (path.dirname(tokenDir) !== root || !path.basename(tokenDir).startsWith('trussd-') ||
+        !dirStat.isDirectory() || dirStat.isSymbolicLink() || (dirStat.mode & 0o777) !== 0o700 ||
+        path.basename(ready.tokenFile) !== 'token' || !tokenStat.isFile() || tokenStat.isSymbolicLink() ||
+        tokenStat.nlink !== 1 || (tokenStat.mode & 0o777) !== 0o600) {
+      throw new Error('unexpected private token handoff')
+    }
+    token = fs.readFileSync(ready.tokenFile, 'utf8')
+    if (!/^[A-Za-z0-9_-]{32}$/.test(token)) throw new Error('invalid generated token')
+  }
+  if (!alive()) throw new Error('daemon exited before CLI')
+  const cli = spawnSync(process.execPath, ['apps/truss-cli/dist/index.js', 'node', 'info', '--url', ready.wsUrl], {
+    env: { ...process.env, TRUSS_URL: 'ws://127.0.0.1:9', ...(mode === 'explicit' ? {} : { TRUSS_TOKEN: token }) },
+    encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL'
+  })
+  if (cli.status !== 0) throw new Error('CLI failed')
+  const info = JSON.parse(cli.stdout)
+  const outputs = [cli.stdout, cli.stderr, fs.readFileSync(readyPath, 'utf8'), fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '']
+  if (info.nodeId !== ready.nodeId || outputs.some((text) => text.includes(token))) throw new Error('CLI verification failed')
+  console.log(`Node ${info.nodeId} answered at ${ready.wsUrl} (${mode} token, redacted)`)
+} catch {
+  console.error('Quick start failed')
+  process.exitCode = 1
+}
+NODE
+BASH
 ```
+
+Generated tokens rotate on restart and previous tokens are rejected; token-path
+collisions or links are refused. Keep a persistent `--data-dir` outside `$TMPDIR`
+only when you need restart state, and use a fresh directory for disposable tests.
+
+For explicit-token mode, paste the same block with its first line prefixed:
+`TRUSS_MODE=explicit bash --noprofile --norc <<'BASH'`. The child prompts on
+`/dev/tty` without echo when `TRUSS_TOKEN` is unset, or accepts `TRUSS_TOKEN` only
+for that child invocation; never export it in the parent shell (prefix with
+`env -u TRUSS_TOKEN` if the parent already exports one). Explicit mode expects
+no `tokenFile`, passes that child-only credential directly to the CLI, and
+still ignores inherited `TRUSS_URL` via `--url`.
+
+Programmatic access uses `@truss/sdk` (and optional `@truss/protocol`); a trusted
+host imports `@truss/runtime` and registers explicit plugins such as
+`WorkerExecutor`. The stock daemon only wires the optional mock plugin enabled by
+`--mock-workers`. For an installed-client example see
+[`scripts/installed-consumer.mts`](scripts/installed-consumer.mts), and for local
+file-output integrations see the Stage and Beam examples. Remote hosts, real
+GPU/model workloads, and paid services are not verified or promised here.
 
 ### Restricted Peer Compute Tokens
 

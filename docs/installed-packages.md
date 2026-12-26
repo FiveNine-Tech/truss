@@ -27,3 +27,6 @@ needed for definition navigation, and the schema fixture under pnpm 10 and
 pnpm 12 without shipping tsconfig or build metadata. The root ignore rules stay
 unchanged, and the tests check these declarations, all built and mapped files,
 and installed archive contents so removing them fails even when CI runs pnpm 10.
+
+For tested versions and upgrade/recovery boundaries, see
+[compatibility.md](compatibility.md) and [upgrade.md](upgrade.md).
