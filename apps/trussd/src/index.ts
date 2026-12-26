@@ -36,7 +36,7 @@ Usage:
 
 Options:
   --name <name>           Node display name (default: truss-node)
-  --host <host>           WebSocket bind host (default: 127.0.0.1)
+  --host <host>           Plaintext WebSocket bind host (default: 127.0.0.1; use loopback behind TLS termination)
   --port <port>           WebSocket port, 0 for ephemeral (default: 7420)
   --socket <path>         Optional Unix domain socket / named pipe path
   --token <secret>        Auth token (env: TRUSS_TOKEN; auto-generated if omitted)

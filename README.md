@@ -52,6 +52,10 @@ Software engineering was only the first domain to adopt autonomous, multi-agent 
 
 Read the full specification in [`docs/architecture.md`](./docs/architecture.md).
 
+### Transport Security
+
+Plaintext `ws://` clients connect only to loopback targets (IPv4 `127.0.0.0/8`, IPv6 `::1`, or hostnames resolving only to loopback), and local sockets remain available. Non-loopback endpoints require `wss://` with normal certificate-chain and hostname verification; TLS failures never fall back to plaintext, and redirects are not followed. The SDK, CLI and federation reconnects share this policy. Built-in `trussd` is a plaintext listener bound to `127.0.0.1` by default: for non-loopback access, put a trusted TLS terminator in front of it and do not expose the plaintext port. Transport checks apply to every connection without changing receiver-configured authorization roles: operator tokens (`token` / `additionalTokens`) keep full access, and restricted compute peer tokens (`peerTokens`) keep their four-method scope. Built-in TLS termination and production remote deployment are not provided.
+
 ---
 
 ## Core Primitives
