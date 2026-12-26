@@ -60,6 +60,20 @@ function captureUnhandled(t: TestContext): unknown[] {
   return seen
 }
 
+function opaqueErrors(): [string, () => unknown][] {
+  return [
+    ['toString-zero', () => ({ toString: 0 })],
+    ['null-prototype', () => Object.create(null)],
+    ['throwing-message', () => {
+      const error = new Error('original')
+      Object.defineProperty(error, 'message', {
+        get() { throw new Error('message getter failed') }
+      })
+      return error
+    }]
+  ]
+}
+
 function captureWarnings(t: TestContext): string[] {
   const seen: string[] = []
   const listener = (warning: Error): void => { seen.push(warning.message) }
@@ -547,6 +561,64 @@ async function runStrictChild(): Promise<void> {
       await loop.close()
     }
   }
+  for (const [valueName, makeValue] of opaqueErrors()) {
+    for (const delivery of ['throw', 'reject'] as const) {
+      const loop = await openLoopback('success')
+      try {
+        warnings.length = 0
+        let calls = 0
+        wrapDispatch(loop, (event, nodeId, next) => {
+          if (event.type !== 'progress') {
+            calls++
+            if (delivery === 'throw') throw makeValue()
+            return Promise.reject(makeValue())
+          }
+          return next(event, nodeId)
+        })
+        const runId = await submitRun(loop, 2)
+        await waitFor(() =>
+          (loop.coordinator.store.getTask(runId, 'work').error ?? '').includes('Unknown error'),
+        `${valueName} opaque event diagnostic`)
+        await waitFor(() => warnings.some((message) => message.includes('Unknown error')),
+          `${valueName} opaque event warning`)
+        assert.equal(calls, 1)
+        assert.equal(loop.effects().length, 1)
+        assert.equal(loop.starts(), 1)
+        assert.equal(loop.coordinator.store.getTask(runId, 'work').status, 'running')
+        await loop.client.call('run.cancel', { runId, reason: 'strict cleanup' })
+      } finally {
+        await loop.close()
+      }
+    }
+    for (const hookMode of ['throw', 'reject'] as const) {
+      const loop = await openLoopback('success')
+      try {
+        warnings.length = 0
+        let hookCalls = 0
+        const marker = `observer-${valueName}-${hookMode}`
+        overrideCallbackHook(loop, () => {
+          hookCalls++
+          if (hookMode === 'throw') throw makeValue()
+          return Promise.reject(makeValue())
+        })
+        wrapDispatch(loop, (event, nodeId, next) => {
+          if (event.type !== 'progress') throw new Error(marker)
+          next(event, nodeId)
+        })
+        const runId = await submitRun(loop, 2)
+        await waitFor(() => warnings.some((message) =>
+          message.includes('callback error handler failed: Unknown error')) &&
+          warnings.some((message) => message.includes(`completed delivery failed: ${marker}`)),
+        `${valueName} ${hookMode} opaque hook warnings`)
+        assert.equal(hookCalls, 1)
+        assert.equal(loop.effects().length, 1)
+        assert.equal(loop.starts(), 1)
+        await loop.client.call('run.cancel', { runId, reason: 'strict cleanup' })
+      } finally {
+        await loop.close()
+      }
+    }
+  }
   process.off('warning', onWarning)
   console.log('strict callback child ok')
 }
@@ -912,6 +984,84 @@ if (process.argv[2] === '--strict-child') {
       }
       assert.doesNotMatch(task.error ?? '', /single read/)
     })
+  }
+
+  for (const [valueName, makeValue] of opaqueErrors()) {
+    for (const rejection of ['throw', 'reject'] as const) {
+      test(`${valueName} onEvent ${rejection} stays local with one execution`, { timeout: 5000 }, async (t) => {
+        const loop = await openLoopback('success')
+        t.after(() => loop.close())
+        const unhandled = captureUnhandled(t)
+        const warnings = captureWarnings(t)
+        let calls = 0
+        wrapDispatch(loop, (event, nodeId, next) => {
+          if (event.type !== 'progress') {
+            calls++
+            if (rejection === 'throw') throw makeValue()
+            return Promise.reject(makeValue())
+          }
+          return next(event, nodeId)
+        })
+        const runId = await submitRun(loop, 2)
+        await waitFor(() =>
+          (loop.coordinator.store.getTask(runId, 'work').error ?? '').includes('Unknown error'),
+        'opaque callback diagnostic')
+        await waitFor(() => warnings.some((message) => message.includes('Unknown error')),
+          'opaque callback warning')
+        await delay(40)
+        assert.deepEqual(unhandled, [])
+        const task = loop.coordinator.store.getTask(runId, 'work')
+        assert.equal(task.status, 'running')
+        assert.equal(loop.coordinator.store.getRun(runId).status, 'running')
+        assert.match(task.error ?? '', /completed delivery failed: Unknown error/)
+        assert.equal(warnings.some((message) =>
+          message.includes('[object Object]') || message.includes('message getter failed')), false)
+        assert.equal(calls, 1)
+        assertSingleAttempt(loop, runId, 'running')
+        const cancelled = await loop.client.call('run.cancel', { runId, reason: 'cleanup' })
+        assert.equal(cancelled.status, 'cancelled')
+        assertSingleAttempt(loop, runId, 'cancelled')
+      })
+    }
+
+    for (const hookMode of ['throw', 'reject'] as const) {
+      test(`${valueName} onDispatchCallbackError ${hookMode} keeps initial diagnostic and one call`, { timeout: 5000 }, async (t) => {
+        const loop = await openLoopback('success')
+        t.after(() => loop.close())
+        const unhandled = captureUnhandled(t)
+        const warnings = captureWarnings(t)
+        const marker = `observer-${valueName}-${hookMode}`
+        let hookCalls = 0
+        overrideCallbackHook(loop, () => {
+          hookCalls++
+          if (hookMode === 'throw') throw makeValue()
+          return Promise.reject(makeValue())
+        })
+        let calls = 0
+        wrapDispatch(loop, (event, nodeId, next) => {
+          if (event.type !== 'progress') {
+            calls++
+            throw new Error(marker)
+          }
+          next(event, nodeId)
+        })
+        const runId = await submitRun(loop, 2)
+        await waitFor(() => warnings.some((message) =>
+          message.includes('callback error handler failed: Unknown error')) &&
+          warnings.some((message) => message.includes(`completed delivery failed: ${marker}`)),
+        'opaque hook warnings')
+        await delay(40)
+        assert.deepEqual(unhandled, [])
+        assert.equal(hookCalls, 1)
+        assert.equal(calls, 1)
+        assert.equal(warnings.some((message) =>
+          message.includes('[object Object]') || message.includes('message getter failed')), false)
+        assertSingleAttempt(loop, runId, 'running')
+        const cancelled = await loop.client.call('run.cancel', { runId, reason: 'cleanup' })
+        assert.equal(cancelled.status, 'cancelled')
+        assertSingleAttempt(loop, runId, 'cancelled')
+      })
+    }
   }
 
   test('strict child process exits cleanly for single and continuous callback errors', { timeout: 20000 }, () => {

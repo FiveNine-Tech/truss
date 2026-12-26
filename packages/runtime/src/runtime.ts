@@ -21,6 +21,7 @@ import {
   type DispatchRunner,
   type DispatchStartParams
 } from '@truss/orchestrator'
+import { formatErrorMessage, safeError } from './error-format.js'
 import { FederationManager } from './federation.js'
 import { loadOrCreateNodeIdentity, type NodeIdentity } from './identity.js'
 import { acquireOwnership } from './ownership.js'
@@ -73,7 +74,7 @@ export class TrussRuntime {
           const cause = context.event.type === 'failed'
             ? ` (${context.event.code}: ${context.event.message})`
             : ''
-          const detail = error instanceof Error ? error.message : String(error)
+          const detail = formatErrorMessage(error)
           const message =
             `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${detail}`
           if (context.event.type === 'completed' || context.event.type === 'failed') {
@@ -300,7 +301,7 @@ export class TrussRuntime {
                 { once: true }
               )
             })
-            .catch((err) => finish(err instanceof Error ? err : new Error(String(err))))
+            .catch((err) => finish(safeError(err)))
         })
       },
 

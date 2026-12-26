@@ -8,6 +8,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcClient, TrussRpcError } from '@truss/transport'
 import type { DispatchStartParams } from '@truss/orchestrator'
+import { formatErrorMessage } from './error-format.js'
 import { isNodeId } from './identity.js'
 
 interface ConnectedPeer {
@@ -25,10 +26,6 @@ export interface FederationCallbacks {
   onPeerConnected?(peer: PeerNode): void
   onPeerDisconnected?(nodeId: string): void
   onDispatchCallbackError?(error: unknown, context: DispatchCallbackErrorContext): void
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 export class FederationManager {
@@ -222,7 +219,7 @@ export class FederationManager {
         try {
           next = await iterator.next()
         } catch (error) {
-          failUnknown(errorMessage(error))
+          failUnknown(formatErrorMessage(error))
           return
         }
         if (next.done) {
@@ -258,10 +255,12 @@ export class FederationManager {
   }
 
   private reportCallbackError(error: unknown, context: DispatchCallbackErrorContext): void {
-    const hook = this.callbacks.onDispatchCallbackError
+    const callbacks = this.callbacks
+    const hook = callbacks.onDispatchCallbackError
     if (hook) {
       try {
-        const result: unknown = hook(error, context)
+        // Preserve the callbacks receiver for stateful hooks.
+        const result: unknown = Reflect.apply(hook, callbacks, [error, context])
         if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
           Promise.resolve(result).catch((hookError: unknown) => {
             this.warnCallbackFailure(error, context, hookError)
@@ -283,14 +282,14 @@ export class FederationManager {
   ): void {
     if (hookError !== undefined) {
       process.emitWarning(
-        `Dispatch ${context.dispatchId} callback error handler failed: ${errorMessage(hookError)}`
+        `Dispatch ${context.dispatchId} callback error handler failed: ${formatErrorMessage(hookError)}`
       )
     }
     const cause = context.event.type === 'failed'
       ? ` (${context.event.code}: ${context.event.message})`
       : ''
     process.emitWarning(
-      `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${errorMessage(error)}`
+      `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${formatErrorMessage(error)}`
     )
   }
 
