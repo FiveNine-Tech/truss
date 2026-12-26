@@ -1,0 +1,73 @@
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { TrussRuntime } from '@truss/runtime'
+import { createBeamPlugin } from './workers.js'
+
+const { values } = parseArgs({
+  options: {
+    name: { type: 'string', default: 'beam-host' },
+    host: { type: 'string', default: '127.0.0.1' },
+    port: { type: 'string', default: '0' },
+    token: { type: 'string' },
+    'data-dir': { type: 'string' }
+  }
+})
+
+const dataDir = values['data-dir']
+if (!dataDir) throw new Error('--data-dir is required')
+const hostDataDir = dataDir
+
+const token = values.token ?? randomBytes(24).toString('base64url')
+const beamPlugin = createBeamPlugin()
+const runtime = new TrussRuntime({
+  name: values.name,
+  dataDir: hostDataDir,
+  capabilities: ['beam.local'],
+  plugins: [beamPlugin]
+})
+
+const server = await runtime.listen({
+  token,
+  ws: { host: values.host, port: Number(values.port) }
+})
+
+let closing = false
+async function shutdown(): Promise<void> {
+  if (closing) return
+  closing = true
+  try {
+    await runtime.close()
+    mkdirSync(hostDataDir, { recursive: true })
+    writeFileSync(
+      join(hostDataDir, 'beam-host-status.json'),
+      `${JSON.stringify({
+        status: 'stopped',
+        activeHandles: beamPlugin.activeHandleCount(),
+        started: beamPlugin.startedCount()
+      })}\n`
+    )
+    process.exitCode = 0
+  } catch (error) {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    process.exitCode = 1
+  }
+}
+
+process.on('SIGINT', () => void shutdown())
+process.on('SIGTERM', () => void shutdown())
+
+const info = runtime.getNodeInfo()
+console.log(
+  JSON.stringify({
+    status: 'ready',
+    nodeId: info.nodeId,
+    name: info.name,
+    fingerprint: info.fingerprint,
+    wsUrl: `ws://${values.host}:${server.wsPort}`,
+    token,
+    capabilities: info.capabilities,
+    executors: info.executors
+  })
+)

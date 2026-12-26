@@ -1,0 +1,30 @@
+{
+  "schema": "beam.parts-list.v1",
+  "parts": [
+    {
+      "part": "A-100",
+      "description": "Base plate",
+      "material": "Aluminum 6061-T6",
+      "quantity": 9007199254740991
+    },
+    {
+      "part": "A-200",
+      "description": "Clevis bracket",
+      "material": "Steel 1018",
+      "quantity": 1
+    },
+    {
+      "part": "A-300",
+      "description": "Pivot pin",
+      "material": "Stainless 304",
+      "quantity": 1
+    },
+    {
+      "part": "A-400",
+      "description": "Retaining ring",
+      "material": "Spring steel",
+      "quantity": 1
+    }
+  ],
+  "totalQuantity": 9007199254740992
+}

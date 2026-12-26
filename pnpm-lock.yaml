@@ -30,6 +30,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/runtime
 
+  examples/beam-review:
+    dependencies:
+      '@truss/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@truss/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@truss/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+
   examples/mock-federation:
     dependencies:
       '@truss/runtime':

@@ -81,7 +81,8 @@ truss/
 │   └── truss-cli/        # CLI for node inspection, pairing, DAG submission, and gate resolution
 ├── examples/
 │   ├── mock-federation/  # End-to-end M1 demo: 2 trussd nodes + mock workers + DAG + remote dispatch + gate
-│   └── stage-review/     # Installed-package Stage shot-list review: CSV, approval, revision and export
+│   ├── stage-review/     # Installed-package Stage shot-list review: CSV, approval, revision and export
+│   └── beam-review/      # Installed-package Beam parts-list review: validation, approval, revision and export
 └── docs/
     └── architecture.md   # Technical architecture and contract specification
 ```
@@ -126,6 +127,16 @@ Packs the five local library archives, installs them outside the monorepo, and r
 ```
 
 The script checks CSV normalization, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 6500 ms JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/stage-review/README.md`](./examples/stage-review/README.md) for details.
+
+### Run the Beam Parts-List Review Example
+
+Packs the same five local library archives, installs them outside the monorepo, and runs a strict TypeScript Beam client with a separate trusted host and real file outputs:
+
+```bash
+./scripts/test-beam-example.mjs
+```
+
+The script checks four-part CSV validation, review revision, restart and cursor resume, history and annotation retention, one export of only the approved 20-unit JSON, and zero exports for rejection, cancellation and malformed CSV. See [`examples/beam-review/README.md`](./examples/beam-review/README.md) for details.
 
 ### Run a Standalone `trussd` Node & Query via CLI
 
