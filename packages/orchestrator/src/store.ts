@@ -25,6 +25,15 @@ export interface InternalTaskMeta {
   gateAfter?: boolean | { prompt?: string }
 }
 
+export type DispatchSettlement = {
+  runId: string
+  taskId: string
+  dispatchId: string
+} & (
+  | { status: 'failed' | 'ready' | 'cancelled'; error: string }
+  | { status: 'succeeded' | 'review_gate'; nodeId: string; summary: string; output?: unknown; prompt?: string }
+)
+
 export class TrussStore {
   private readonly db: DatabaseSync
   private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
@@ -51,6 +60,19 @@ export class TrussStore {
     event: RuntimeEventPayload,
     scope?: { runId?: string; workspaceId?: string }
   ): RuntimeEventEnvelope {
+    const envelope = this.insertEvent(event, scope)
+    this.publish(envelope)
+    return envelope
+  }
+
+  private publish(envelope: RuntimeEventEnvelope): void {
+    for (const listener of this.eventListeners) listener(envelope)
+  }
+
+  private insertEvent(
+    event: RuntimeEventPayload,
+    scope?: { runId?: string; workspaceId?: string }
+  ): RuntimeEventEnvelope {
     const ts = Date.now()
     const runId = scope?.runId ?? ('runId' in event ? event.runId : 'gate' in event ? event.gate.runId : 'artifact' in event ? event.artifact.runId : 'message' in event ? event.message.runId : null)
     const workspaceId =
@@ -65,15 +87,12 @@ export class TrussStore {
       `INSERT INTO events (ts, run_id, workspace_id, payload_json) VALUES (?, ?, ?, ?)`
     )
     const res = stmt.run(ts, runId, workspaceId, JSON.stringify(event))
-    const envelope: RuntimeEventEnvelope = {
+    if (!res.changes) throw new Error(`Cannot record ${event.type}`)
+    return {
       seq: Number(res.lastInsertRowid),
       ts,
       event
     }
-    for (const listener of this.eventListeners) {
-      listener(envelope)
-    }
-    return envelope
   }
 
   listEvents(filter: {
@@ -323,12 +342,39 @@ export class TrussStore {
            RETURNING *`
         )
         .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
-      if (!row) return
+      if (!row) {
+        const current = this.db.prepare(
+          `SELECT 1 FROM tasks JOIN runs ON runs.id = tasks.run_id
+           WHERE run_id = ? AND task_id = ? AND attempts = ? AND tasks.status = 'ready'
+             AND runs.status = 'running'`
+        ).get(runId, taskId, expectedAttempts)
+        if (current) throw new Error('Task claim was ignored')
+        return
+      }
       const task = this.mapTask(row)
       // Placement follows plugin hooks. The existing NOT NULL column uses '' until then.
       this.recordDispatch({ runId, taskId, dispatchId, attempt: task.attempts, nodeId: '' })
       return task
     })
+  }
+
+  failReadyTask(workspaceId: string, task: TaskRecord, error: string): boolean {
+    const { runId, taskId, attempts } = task
+    const event = this.transaction(() => {
+      const result = this.db.prepare(
+        `UPDATE tasks SET status = 'failed', error = ?, updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')`
+      ).run(error, new Date().toISOString(), runId, taskId, attempts)
+      if (!result.changes) return
+      return this.insertEvent(
+        { type: 'task.status', runId, taskId, status: 'failed', error },
+        { runId, workspaceId }
+      )
+    })
+    if (!event) return false
+    this.publish(event)
+    return true
   }
 
   private transaction<T>(write: () => T): T {
@@ -427,9 +473,52 @@ export class TrussStore {
 
   finishDispatch(dispatchId: string, status: 'succeeded' | 'failed' | 'cancelled'): void {
     const now = new Date().toISOString()
-    this.db
-      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ?`)
+    const result = this.db
+      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ? AND status = 'running'`)
       .run(status, now, dispatchId)
+    if (!result.changes) throw new Error(`Cannot finish dispatch ${dispatchId}`)
+  }
+
+  settleDispatch(workspaceId: string, result: DispatchSettlement): boolean {
+    const { runId, taskId, dispatchId, status } = result
+    const scope = { runId, workspaceId }
+    const events = this.transaction(() => {
+      const task = this.getTask(runId, taskId)
+      if (task.currentDispatchId !== dispatchId) return
+      if (task.status !== 'running' && task.status !== 'paused_question') return
+
+      const outcome = status === 'ready' ? 'failed' : status === 'review_gate' ? 'succeeded' : status
+      this.finishDispatch(dispatchId, outcome)
+      const patch = 'error' in result
+        ? { status, error: result.error }
+        : { status, summary: result.summary, output: result.output }
+      const updated = this.updateTask(runId, taskId, patch)
+      if (updated.status !== status) throw new Error(`Cannot update task ${taskId}`)
+
+      const details = 'error' in result
+        ? { error: result.error }
+        : { summary: result.summary, nodeId: result.nodeId }
+      const events = [this.insertEvent(
+        { type: 'task.status', runId, taskId, dispatchId, status, ...details }, scope
+      )]
+      if (result.status === 'review_gate') {
+        const prompt = result.prompt || `Review output of task "${task.title ?? taskId}": ${result.summary}`
+        const gate = this.createGate({ runId, taskId, phase: 'after', prompt })
+        events.push(this.insertEvent({ type: 'gate.opened', gate }, scope))
+      }
+      return events
+    })
+    if (!events) return false
+    // Listeners may synchronously cancel or schedule another attempt.
+    for (const event of events) this.publish(event)
+    return true
+  }
+
+  recordSettlementError(dispatchId: string, message: string): void {
+    this.db.prepare(
+      `UPDATE tasks SET error = ?, updated_at = ?
+       WHERE current_dispatch_id = ? AND status IN ('running', 'paused_question')`
+    ).run(message, new Date().toISOString(), dispatchId)
   }
 
   // --- Decision Gates ---
@@ -453,7 +542,7 @@ export class TrussStore {
       createdAt: now,
       resolvedAt: null
     }
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO gates (id, run_id, task_id, phase, prompt, status, feedback, resolved_by, created_at, resolved_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -470,6 +559,7 @@ export class TrussStore {
         gate.createdAt,
         null
       )
+    if (!result.changes) throw new Error(`Cannot create gate for ${gate.taskId}`)
     return gate
   }
 

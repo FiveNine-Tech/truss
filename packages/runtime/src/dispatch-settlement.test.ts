@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import type { RuntimeEventEnvelope, TaskTarget } from '@truss/protocol'
+import { TrussOrchestrator } from '@truss/orchestrator'
 import { TrussRuntime } from './index.js'
 
 function fixture(t: TestContext) {
@@ -23,7 +24,7 @@ function fixture(t: TestContext) {
   const workspace = store.createWorkspace({
     name: 'dispatch', domain: 'test', nodeId, rootPath: dataDir, metadata: {}
   })
-  const start = (target?: TaskTarget) => orchestrator.createAndStartRun({
+  const start = (target?: TaskTarget, owner = orchestrator) => owner.createAndStartRun({
     workspaceId: workspace.id,
     metadata: {},
     tasks: [{ id: 'a', executorKind: 'test', dependsOn: [], input: {}, maxRetries: 1, target }]
@@ -187,7 +188,10 @@ test('an insert failure rolls back the claim before any worker starts', async (t
   assert.equal(starts, 0)
   const task = store.getTask(run.id, 'a')
   assert.equal(task.attempts, 0)
-  assert.equal(task.status, 'ready')
+  assert.equal(task.status, 'failed')
+  assert.match(task.error ?? '', /dispatch insert failed/)
+  assert.equal(store.getRun(run.id).status, 'failed')
+  assert.equal(store.listEvents({ runId: run.id }).at(-1)?.event.type, 'run.status')
   assert.equal(task.currentDispatchId, null)
   assert.deepEqual(rows(), [])
 })
@@ -222,3 +226,141 @@ test('places named and capability-based dispatches on the actual peer', { timeou
     assert.equal(rows().find((row) => row.id === id)?.status, 'succeeded')
   }
 })
+
+test('cancellation on running prevents local and both peer launches', async (t) => {
+  const { runtime, store, start, orchestrator, rows } = fixture(t)
+  const peer = new TrussRuntime({ name: 'worker', capabilities: ['gpu'] })
+  t.after(() => peer.close())
+  const starts: string[] = []
+  const executor = {
+    kind: 'test',
+    async start({ dispatchId }: { dispatchId: string }) {
+      starts.push(dispatchId)
+      return { dispatchId, async cancel() {} }
+    }
+  }
+  runtime.registerExecutor(executor)
+  peer.registerExecutor(executor)
+  const server = await peer.listen({ token: 'test', ws: { host: '127.0.0.1', port: 0 } })
+  await runtime.federation.connectPeer({
+    name: 'alias', url: `ws://127.0.0.1:${server.wsPort}`, token: 'test'
+  })
+  const remote = t.mock.method(runtime.federation, 'dispatchOnPeer')
+  store.onEvent(({ event }) => {
+    if (event.type === 'task.status' && event.status === 'running') {
+      void orchestrator.cancelRun(event.runId)
+    }
+  })
+  for (const target of [{ node: 'local' }, { node: 'alias' }, { requiredCapabilities: ['gpu'] }]) {
+    const run = start(target)
+    assert.equal(run.status, 'cancelled')
+  }
+  await setImmediate()
+  assert.deepEqual([starts.length, remote.mock.callCount()], [0, 0])
+  assert.deepEqual(rows().map((row) => [row.status, row.finished]), Array(3).fill(['cancelled', 1]))
+})
+
+test('cancellation closes an unplaced attempt before a blocked hook rejects', async (t) => {
+  const { runtime, start, orchestrator, rows } = fixture(t)
+  runtime.registerPlugin({
+    id: 'blocked', version: '1',
+    hooks: {
+      async beforeDispatch() {
+        await setImmediate()
+        throw new Error('late')
+      }
+    }
+  })
+  const run = start()
+  await orchestrator.cancelRun(run.id)
+  const atCancel = rows()
+  await setImmediate()
+  assert.deepEqual(rows(), atCancel)
+  assert.equal(atCancel[0]?.status, 'cancelled')
+  assert.equal(atCancel[0]?.finished, 1)
+})
+
+test('a cancelled legacy runner releases its late handle and ignores its first callback', async (t) => {
+  const { store, start, timeline, rows } = fixture(t)
+  let late!: () => void
+  let releases = 0
+  const legacy = new TrussOrchestrator(store, {
+    async startDispatch({ dispatchId }, emit) {
+      late = () => emit({ type: 'completed', summary: 'late', ts: Date.now() }, 'custom')
+      await setImmediate()
+      return { nodeId: 'custom', handle: { dispatchId, async cancel() { releases++ } } }
+    }
+  })
+  const run = start(undefined, legacy)
+  await legacy.cancelRun(run.id)
+  late()
+  await setImmediate()
+  late()
+  assert.equal(releases, 1)
+  assert.equal(rows()[0]?.status, 'cancelled')
+  assert.deepEqual(timeline(), [
+    ['run.created'], ['ready', undefined], ['cancelled', run.tasks[0]!.currentDispatchId], ['cancelled']
+  ])
+})
+
+test('an ignored claim fails without creating an attempt', async (t) => {
+  const { store, db, start, rows } = fixture(t)
+  db.exec(`CREATE TRIGGER skip BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'running'
+           BEGIN SELECT RAISE(IGNORE); END`)
+  const run = start()
+  await setImmediate()
+  assert.equal(store.getRun(run.id).status, 'failed')
+  assert.equal(store.getTask(run.id, 'a').attempts, 0)
+  assert.deepEqual(rows(), [])
+})
+
+test('a competing writer cannot strand a lone task after claim rollback', async (t) => {
+  const { store, db, start, rows } = fixture(t)
+  store.onEvent(({ event }) => {
+    if (event.type === 'task.status' && event.status === 'ready') db.exec('BEGIN IMMEDIATE')
+  })
+  const run = start()
+  db.exec('ROLLBACK')
+  await setImmediate()
+  assert.equal(store.getRun(run.id).status, 'failed')
+  assert.match(store.getTask(run.id, 'a').error ?? '', /locked/)
+  assert.deepEqual(rows(), [])
+})
+
+for (const [mode, trigger, action] of [
+  ['throw', 'UPDATE OF status ON dispatches', "ABORT, 'finish fault'"],
+  ['complete', 'UPDATE OF status ON dispatches', 'IGNORE'],
+  ['retry', 'UPDATE OF status ON dispatches', 'IGNORE'],
+  ['complete', "INSERT ON events WHEN json_extract(NEW.payload_json, '$.status') = 'succeeded'", 'IGNORE'],
+  ['complete', "UPDATE OF status ON tasks WHEN NEW.status = 'succeeded'", "ABORT, 'task fault'"]
+] as const) {
+  test(`rolls back ${mode} settlement on ${trigger} (${action})`, async (t) => {
+    const { runtime, store, db, start, rows } = fixture(t)
+    db.exec(`CREATE TRIGGER fault BEFORE ${trigger} BEGIN SELECT RAISE(${action}); END`)
+    let starts = 0
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        starts++
+        if (mode === 'throw') throw new Error('start failed')
+        if (mode === 'retry') {
+          emit({ type: 'failed', code: 'RETRY', message: 'again', ts: Date.now() })
+        } else {
+          emit({ type: 'completed', summary: 'done', ts: Date.now() })
+        }
+        return { dispatchId, async cancel() {} }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = store.getTask(run.id, 'a')
+    assert.equal(starts, 1)
+    assert.equal(store.getRun(run.id).status, 'running')
+    assert.equal(task.status, 'running')
+    assert.match(task.error ?? '', /Cannot settle/)
+    assert.deepEqual(rows().map((row) => [row.status, row.finished]), [['running', 0]])
+    assert.ok(!store.listEvents({ runId: run.id }).some(({ event }) =>
+      event.type === 'run.status' || (event.type === 'task.status' && event.status === 'succeeded')
+    ))
+  })
+}
