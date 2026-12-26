@@ -292,10 +292,21 @@ function validateReceipt(scenario, receipt, challenge, seen = seenRunIds) {
   return receipt
 }
 
+function failureContext(result) {
+  const lines = result.stderr.trim().split(/\r?\n/).filter(Boolean)
+  if (lines.length === 0) return ''
+  const marked = lines.find((line) => /^(AssertionError|Error|TypeError|RangeError)\b/.test(line))
+  return `: ${marked ?? lines.at(-1)}`
+}
+
 function parseScenarioResult(scenario, result, challenge, seen = seenRunIds) {
-  if (result.timedOut) throw new Error(`Missing receipt for ${scenario}: timed out`)
+  if (result.timedOut) {
+    throw new Error(`Missing receipt for ${scenario}: timed out${failureContext(result)}`)
+  }
   if (result.status !== 0) {
-    throw new Error(`Missing receipt for ${scenario}: exit status ${result.status}`)
+    throw new Error(
+      `Missing receipt for ${scenario}: exit status ${result.status}${failureContext(result)}`
+    )
   }
   const lines = result.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0)
   if (lines.length === 0) throw new Error(`Missing receipt for ${scenario}`)
