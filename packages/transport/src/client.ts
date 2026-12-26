@@ -15,9 +15,13 @@ import {
   type UnaryRpcMethodName
 } from '@truss/protocol'
 import { TrussRpcError } from './error.js'
+import {
+  assertPlaintextWebSocketTarget,
+  toTransportConnectionError
+} from './transport-security.js'
 
 export interface TrussRpcClientOptions {
-  /** Endpoint URL: "ws://host:port", "wss://host:port", "unix:///path/to.sock", or "pipe://name". */
+  /** Endpoint URL: "ws://host:port" (loopback only), "wss://host:port", "unix:///path/to.sock", or "pipe://name". */
   endpoint: string
   token: string
   defaultTimeoutMs?: number
@@ -41,6 +45,7 @@ interface PendingStream {
 interface RpcConnection {
   id: number
   target: string
+  abort: AbortController
   pendingWs?: WebSocket | null
   ws: WebSocket | null
   socket: Socket | null
@@ -128,6 +133,7 @@ export class TrussRpcClient {
     const connection: RpcConnection = {
       id: ++this.nextConnectionId,
       target: this.options.endpoint,
+      abort: new AbortController(),
       ws: null,
       socket: null,
       ready: false,
@@ -195,6 +201,8 @@ export class TrussRpcClient {
     if (connection.closed) return Promise.resolve()
     connection.closing = true
     connection.ready = false
+    // Cancel preflight resolution and address lookup for this connection only.
+    connection.abort.abort()
     if (this.active === connection) this.active = null
     if (this.connecting?.connection === connection) this.connecting = undefined
     const error = explicit ? this.closeError(connection) : this.disconnectedError(connection)
@@ -526,7 +534,30 @@ export class TrussRpcClient {
 
   private async connectWs(connection: RpcConnection, url: string): Promise<void> {
     connection.target = url
-    const ws = new WebSocket(url)
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      throw new TrussRpcError('INVALID_PARAMS', `Unsupported endpoint scheme: ${url}`)
+    }
+    if (!parsed.hostname) {
+      throw new TrussRpcError('INVALID_PARAMS', 'WebSocket endpoint requires a host')
+    }
+    let target: Awaited<ReturnType<typeof assertPlaintextWebSocketTarget>>
+    try {
+      target = await assertPlaintextWebSocketTarget(parsed, connection.abort.signal)
+    } catch (error) {
+      if (connection.abort.signal.aborted || connection.closing || connection.closed) {
+        throw new TrussRpcError('CANCELLED', 'Connection closed')
+      }
+      throw error
+    }
+    if (connection.abort.signal.aborted || connection.closing || connection.closed) {
+      throw new TrussRpcError('CANCELLED', 'Connection closed')
+    }
+    const ws = new WebSocket(url, {
+      followRedirects: false,
+      rejectUnauthorized: true,
+      ...target
+    })
     // Late transport errors after an aborted upgrade must not go unhandled.
     ws.on('error', () => {})
     connection.pendingWs = ws
@@ -556,7 +587,11 @@ export class TrussRpcClient {
       const onError = (err: Error): void => {
         const abandoned = connection.pendingWs !== ws || connection.closing
         if (connection.pendingWs === ws) connection.pendingWs = null
-        finish(abandoned ? new TrussRpcError('CANCELLED', 'Connection closed') : err)
+        finish(
+          abandoned
+            ? new TrussRpcError('CANCELLED', 'Connection closed')
+            : toTransportConnectionError(err)
+        )
       }
       const onClose = (): void => {
         const abandoned = connection.pendingWs !== ws || connection.closing
@@ -716,6 +751,7 @@ export class TrussRpcClient {
     if (connection.closed) return
     connection.closed = true
     connection.ready = false
+    connection.abort.abort()
     connection.ws = null
     connection.socket = null
     if (this.active === connection) this.active = null

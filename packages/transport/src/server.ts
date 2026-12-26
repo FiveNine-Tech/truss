@@ -59,6 +59,7 @@ export interface TrussRpcServerOptions {
   /** Optional compute credentials limited to PEER_RPC_METHODS. Independent of operator tokens. */
   peerTokens?: readonly string[]
   handlers: RpcHandlerMap
+  /** Plaintext WebSocket listener; keep it on loopback or behind trusted TLS termination. */
   ws?: { host?: string; port: number }
   socketPath?: string
 }
