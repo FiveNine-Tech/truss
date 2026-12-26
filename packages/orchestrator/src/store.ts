@@ -20,6 +20,7 @@ import type {
   Workspace
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
+import { cancelBlockedTasks, terminalStatus } from './run-state.js'
 
 // A losing gate claim can briefly overlap the winner's follow-up writes.
 const WRITE_TIMEOUT_MS = 10
@@ -375,6 +376,74 @@ export class TrussStore {
       return this.insertEvent({ type: 'run.status', runId, status }, { runId, workspaceId })
     })
     if (event) this.publish(event)
+  }
+
+  // Only the runtime holding exclusive directory ownership can infer lost workers.
+  recoverInterruptedRuns(): void {
+    this.transaction(() => {
+      for (const row of this.db.prepare("SELECT id FROM runs WHERE status = 'running'").all()) {
+        this.recoverRun(this.getRun(String(row.id)))
+      }
+    }, 'IMMEDIATE')
+  }
+
+  private recoverRun(run: RunRecord): void {
+    const { id: runId, workspaceId } = run
+    const scope = { runId, workspaceId }
+    const byId = new Map(run.tasks.map(task => [task.taskId, task]))
+    const transition = (taskId: string, status: 'failed' | 'cancelled', error: string, dispatchId?: string) => {
+      const updated = this.updateTask(runId, taskId, { status, error })
+      if (updated.status !== status) throw new Error(`Cannot update task ${taskId}`)
+      this.insertEvent({ type: 'task.status', runId, taskId, status, error, dispatchId }, scope)
+      return updated
+    }
+
+    for (const task of run.tasks) {
+      const { taskId, status, currentDispatchId } = task
+      if (status === 'pending') {
+        // Pending descendants of an actionable gate still have a path forward.
+        if (!task.dependsOn.every(dep => byId.get(dep)?.status === 'succeeded')) continue
+      } else if (status === 'awaiting_gate' || status === 'review_gate') {
+        if (this.hasCurrentGate(task)) continue
+      } else if (status !== 'ready' && status !== 'running' && status !== 'paused_question') {
+        continue
+      }
+
+      let dispatchId: string | undefined
+      if ((status === 'running' || status === 'paused_question') && currentDispatchId) {
+        const match = this.db.prepare(
+          `SELECT 1 FROM dispatches WHERE id = ? AND run_id = ? AND task_id = ?
+             AND attempt = ? AND status = 'running'`
+        ).get(currentDispatchId, runId, taskId, task.attempts)
+        if (match) {
+          dispatchId = currentDispatchId
+          this.finishDispatch(dispatchId, 'failed')
+        }
+      }
+      const reason = `Runtime interrupted while task was ${status}`
+      const error = task.error ? `${reason}: ${task.error}` : reason
+      byId.set(taskId, transition(taskId, 'failed', error, dispatchId))
+    }
+
+    cancelBlockedTasks(byId, (taskId, error) => transition(taskId, 'cancelled', error))
+    const status = terminalStatus([...byId.values()])
+    if (status && this.markRunFinished(runId, status)) {
+      this.insertEvent({ type: 'run.status', runId, status }, scope)
+    }
+  }
+
+  private hasCurrentGate(task: TaskRecord): boolean {
+    const row = this.db.prepare(
+      'SELECT * FROM gates WHERE run_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1'
+    ).get(task.runId, task.taskId)
+    if (row?.status !== 'open') return false
+    try {
+      this.checkCurrentGate(this.mapGate(row), task)
+      return true
+    } catch (error) {
+      if (error instanceof TrussRpcError && error.code === 'CONFLICT') return false
+      throw error
+    }
   }
 
   cancelRun(runId: string, reason: string, onCommitted: (dispatches: readonly string[]) => void): void {

@@ -61,6 +61,7 @@ export class TrussRuntime {
       this.identity = loadOrCreateNodeIdentity(dataDir)
       store = new TrussStore(dataDir ? join(dataDir, 'truss.sqlite') : ':memory:')
       this.store = store
+      if (dataDir) store.recoverInterruptedRuns()
 
       this.federation = new FederationManager({
         onPeerConnected: (peer) => {
