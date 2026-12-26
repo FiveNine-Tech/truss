@@ -7,6 +7,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { publishablePackages, verifyInstalledPackage } from './installed-files.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const libraries = ['protocol', 'transport', 'orchestrator', 'runtime', 'sdk']
@@ -57,6 +58,7 @@ function install() {
     assert(!entry.link && archives.some(file => entry.resolved === `file:${file}`),
       `Expected local archive for ${path}`)
   }
+  for (const pkg of publishablePackages) verifyInstalledPackage(pkg, root, dir)
 }
 
 function compile() {
