@@ -40,13 +40,67 @@ export type RpcHandlerMap = {
   [M in StreamingRpcMethodName]?: StreamingRpcHandler<M>
 }
 
+export type RpcTokenScope = 'operator' | 'peer'
+
+/** Compute peer tokens may call only these methods; every other name fails closed. */
+export const PEER_RPC_METHODS = [
+  'node.info',
+  'federation.dispatch',
+  'federation.sendInput',
+  'federation.cancel'
+] as const satisfies readonly RpcMethodName[]
+export type PeerRpcMethodName = (typeof PEER_RPC_METHODS)[number]
+const PEER_RPC_METHOD_SET: ReadonlySet<string> = new Set(PEER_RPC_METHODS)
+
 export interface TrussRpcServerOptions {
   token: string
-  /** Additional accepted bearer tokens. Each token is a distinct caller scope. */
+  /** Additional accepted bearer tokens. Each token is a distinct caller scope with full operator access. */
   additionalTokens?: readonly string[]
+  /** Optional compute credentials limited to PEER_RPC_METHODS. Independent of operator tokens. */
+  peerTokens?: readonly string[]
   handlers: RpcHandlerMap
   ws?: { host?: string; port: number }
   socketPath?: string
+}
+
+interface AuthenticatedCredential {
+  token: string
+  scope: RpcTokenScope
+}
+
+function invalidTokenConfiguration(detail: string): never {
+  throw new Error(`Invalid RPC token configuration: ${detail}`)
+}
+
+function normalizeTokenList(value: unknown, field: string): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) invalidTokenConfiguration(`${field} must be an array of strings`)
+  return value.map((token) => {
+    if (typeof token !== 'string') invalidTokenConfiguration(`${field} entries must be strings`)
+    return token
+  })
+}
+
+function validateCredentials(options: TrussRpcServerOptions): AuthenticatedCredential[] {
+  if (typeof options.token !== 'string') invalidTokenConfiguration('token must be a string')
+  const operatorTokens = [options.token, ...normalizeTokenList(options.additionalTokens, 'additionalTokens')]
+  const peerTokens = normalizeTokenList(options.peerTokens, 'peerTokens')
+  const seen = new Set<string>()
+  const credentials: AuthenticatedCredential[] = []
+  for (const [scope, tokens] of [
+    ['operator', operatorTokens],
+    ['peer', peerTokens]
+  ] as const) {
+    for (const token of tokens) {
+      if (token.length === 0) invalidTokenConfiguration('token values must not be empty')
+      if (seen.has(token)) {
+        invalidTokenConfiguration('duplicate token values are not allowed within or across roles')
+      }
+      seen.add(token)
+      credentials.push({ token, scope })
+    }
+  }
+  return credentials
 }
 
 function constantTimeTokenEquals(actual: string | undefined, expected: string): boolean {
@@ -62,7 +116,7 @@ function credentialScope(token: string): string {
 }
 
 export class TrussRpcServer {
-  private readonly tokens: readonly string[]
+  private readonly credentials: readonly AuthenticatedCredential[]
   private readonly handlers: RpcHandlerMap
   private readonly options: TrussRpcServerOptions
   private wss: WebSocketServer | null = null
@@ -74,15 +128,15 @@ export class TrussRpcServer {
 
   constructor(options: TrussRpcServerOptions) {
     this.options = options
-    this.tokens = [options.token, ...(options.additionalTokens ?? [])]
+    this.credentials = validateCredentials(options)
     this.handlers = options.handlers
   }
 
-  private authenticate(token: string | undefined): string | undefined {
+  private authenticate(token: string | undefined): AuthenticatedCredential | undefined {
     if (!token) return undefined
-    let matched: string | undefined
-    for (const expected of this.tokens) {
-      if (constantTimeTokenEquals(token, expected)) matched = expected
+    let matched: AuthenticatedCredential | undefined
+    for (const credential of this.credentials) {
+      if (constantTimeTokenEquals(token, credential.token)) matched = credential
     }
     return matched
   }
@@ -257,8 +311,8 @@ export class TrussRpcServer {
       }
     }
 
-    const matchedToken = this.authenticate(frame.token)
-    if (!matchedToken) {
+    const credential = this.authenticate(frame.token)
+    if (!credential) {
       const err = new TrussRpcError('UNAUTHORIZED', 'Invalid or missing auth token').toBody()
       if (frame.stream) {
         sendStreamError(err)
@@ -267,7 +321,16 @@ export class TrussRpcServer {
       }
       return
     }
-    const callerScope = credentialScope(matchedToken)
+    if (credential.scope !== 'operator' && !PEER_RPC_METHOD_SET.has(frame.method)) {
+      const err = new TrussRpcError('UNAUTHORIZED', 'Credential is not authorized for this RPC method').toBody()
+      if (frame.stream) {
+        sendStreamError(err)
+      } else {
+        sendFrame({ kind: 'response', id: frame.id, ok: false, error: err })
+      }
+      return
+    }
+    const callerScope = credentialScope(credential.token)
 
     if (!(frame.method in RPC_METHODS)) {
       const err = new TrussRpcError('METHOD_NOT_FOUND', `Unknown RPC method: ${frame.method}`).toBody()
