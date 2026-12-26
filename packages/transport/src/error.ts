@@ -22,6 +22,10 @@ export class TrussRpcError extends Error {
 
 export function toRpcErrorBody(error: unknown): RpcErrorBody {
   if (error instanceof TrussRpcError) {
+    // v1 clients reject unknown error codes, so keep validation errors local.
+    if (error.code === 'INVALID_RESPONSE') {
+      return { code: 'PEER_UNAVAILABLE', message: error.message }
+    }
     return error.toBody()
   }
   if (error instanceof Error) {

@@ -20,6 +20,7 @@ import {
 export const RpcErrorCodeSchema = z.enum([
   'UNAUTHORIZED',
   'INVALID_PARAMS',
+  'INVALID_RESPONSE',
   'METHOD_NOT_FOUND',
   'NOT_FOUND',
   'CONFLICT',

@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { FederationManager } from './federation.js'
+import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
+import type { WorkerEvent } from '@truss/protocol'
+
+test('peer dispatch stops on malformed stream chunks and keeps the peer usable', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  let dispatchAborted = false
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async (_params, emit, { signal }) => {
+        emit({ type: 'log', level: 'info', message: 'started', ts: 1 })
+        emit({ type: 'progress', percent: 200, detail: 'raw-chunk-secret', ts: 2 } as never)
+        emit({ type: 'log', level: 'info', message: 'late', ts: 3 })
+        await once(signal, 'abort')
+        dispatchAborted = true
+      },
+      'federation.sendInput': () => ({ delivered: 'yes', secret: 'raw-input-secret' }) as never,
+      'federation.cancel': () => ({ cancelled: true }) as never
+    }
+  })
+  await server.start()
+  const federation = new FederationManager()
+  t.after(async () => {
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const events: WorkerEvent[] = []
+  const { nodeId, handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run',
+    taskId: 'task',
+    dispatchId: 'dispatch',
+    executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {},
+    upstreamArtifacts: []
+  }, (event) => events.push(event))
+  assert.equal(nodeId, 'remote')
+  assert.equal(handle.dispatchId, 'dispatch')
+
+  const deadline = performance.now() + 1000
+  while (!events.some((event) => event.type === 'failed')) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for peer stream failure')
+    await delay(5)
+  }
+  assert.deepEqual(events.map((event) => event.type), ['log', 'failed'])
+  const failure = events[1]!
+  assert.equal(failure.type, 'failed')
+  if (failure.type === 'failed') {
+    assert.equal(failure.code, 'PEER_STREAM_ERROR')
+    assert.match(failure.message, /invalid federation\.dispatch/i)
+    assert.doesNotMatch(failure.message, /raw-chunk-secret/)
+  }
+  while (!dispatchAborted) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for dispatch cancel')
+    await delay(5)
+  }
+
+  await assert.rejects(
+    peer.client.call('federation.sendInput', {
+      dispatchId: 'dispatch',
+      text: 'hello'
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof TrussRpcError)
+      assert.equal(error.code, 'INVALID_RESPONSE')
+      assert.doesNotMatch(error.message, /raw-input-secret/)
+      return true
+    }
+  )
+  await handle.cancel()
+  assert.equal(peer.client.isConnected, true)
+})
+
+test('hub maps malformed peer handshakes to legacy peer errors without registering', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const peerServer = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({ fingerprint: 'raw-peer-secret' }) as never
+    }
+  })
+  await peerServer.start()
+  const federation = new FederationManager()
+  const hub = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'hub', name: 'hub', fingerprint: 'hub-fp', protocolVersion: 1,
+        capabilities: [], executors: [], startedAt: ''
+      }),
+      'node.peers.connect': (params) => federation.connectPeer(params),
+      'workspace.list': () => ({ workspaces: [] })
+    }
+  })
+  await hub.start()
+  const client = new TrussRpcClient({ token, endpoint: `ws://127.0.0.1:${hub.wsPort}` })
+  t.after(async () => {
+    await client.close()
+    await federation.closeAll()
+    await hub.stop()
+    await peerServer.stop()
+  })
+  await client.connect()
+
+  const start = performance.now()
+  await assert.rejects(
+    client.call('node.peers.connect', {
+      url: `ws://127.0.0.1:${peerServer.wsPort}`,
+      token
+    }, { timeoutMs: 500 }),
+    (error: unknown) => {
+      assert.ok(error instanceof TrussRpcError)
+      assert.equal(error.code, 'PEER_UNAVAILABLE')
+      assert.match(error.message, /invalid node\.info/i)
+      assert.doesNotMatch(error.message, /raw-peer-secret/)
+      assert.equal(error.data, undefined)
+      return true
+    }
+  )
+  assert.ok(performance.now() - start < 500)
+  assert.deepEqual(federation.listPeers(), [])
+  assert.equal(federation.resolvePeer('test'), null)
+  assert.deepEqual(await client.call('workspace.list', {}), { workspaces: [] })
+  assert.equal(client.isConnected, true)
+})
