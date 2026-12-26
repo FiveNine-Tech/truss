@@ -8,7 +8,11 @@ import { setImmediate } from 'node:timers/promises'
 import type { GateRecord, RuntimeEventEnvelope, WorkerLaunchContext } from '@truss/protocol'
 import { TrussRuntime } from './index.js'
 
-async function fixture(t: TestContext, phase: 'before' | 'after' = 'before') {
+async function fixture(
+  t: TestContext,
+  phase: 'before' | 'after' = 'before',
+  beforeRun?: (runtime: TrussRuntime, starts: WorkerLaunchContext[]) => void
+) {
   const dataDir = mkdtempSync(join(tmpdir(), 'truss-gate-'))
   const runtime = new TrussRuntime({ dataDir, name: 'first' })
   const second = new TrussRuntime({ dataDir, name: 'second' })
@@ -37,6 +41,7 @@ async function fixture(t: TestContext, phase: 'before' | 'after' = 'before') {
   const workspace = store.createWorkspace({
     name: 'gate', domain: 'test', nodeId: runtime.identity.nodeId, rootPath: dataDir, metadata: {}
   })
+  beforeRun?.(runtime, starts)
   const { id: runId } = orchestrator.createAndStartRun({
     workspaceId: workspace.id,
     metadata: {},
@@ -55,9 +60,61 @@ async function fixture(t: TestContext, phase: 'before' | 'after' = 'before') {
     run: store.getRun(runId), gates: store.listGates({ runId }), events: events(),
     live: [...live], starts: starts.map((ctx) => ctx.dispatchId)
   })
-  const answer = { gateId: current().id, decision: 'approve', resolvedBy: 'operator' } as const
+  const gateId = store.listGates({ runId })[0]!.id
+  const answer = { gateId, decision: 'approve', resolvedBy: 'operator' } as const
   return { db, store, orchestrator, second, runId, starts, live, complete, current, task, events, snapshot, answer }
 }
+
+for (const cancel of [true, false]) {
+  test(`approval inside gate.opened waits for listeners ${cancel ? 'to cancel' : 'before starting'}`, async (t) => {
+    const observed: number[] = []
+    const { store, runId, task, live, events, starts, db } = await fixture(t, 'before', (runtime, calls) => {
+      runtime.store.onEvent(({ event }) => {
+        if (event.type === 'gate.opened') {
+          runtime.orchestrator.resolveGate({ gateId: event.gate.id, decision: 'approve', resolvedBy: 'operator' })
+        }
+        if (event.type === 'gate.resolved') {
+          observed.push(calls.length)
+          if (cancel) void runtime.orchestrator.cancelRun(event.gate.runId)
+        }
+      })
+    })
+    assert.deepEqual(observed, [0])
+    assert.equal(starts.length, cancel ? 0 : 1)
+    assert.equal(task().attempts, starts.length)
+    assert.equal(task().status, cancel ? 'cancelled' : 'running')
+    assert.equal(store.getRun(runId).status, task().status)
+    assert.equal(db.prepare('SELECT id FROM dispatches').all().length, starts.length)
+    assert.deepEqual(live, events())
+  })
+}
+
+test('a listener error does not skip cancellation or discard committed events', async (t) => {
+  const { store, orchestrator, answer, runId, starts, events, live } = await fixture(t)
+  store.onEvent(({ event }) => {
+    if (event.type === 'gate.resolved') throw new Error('listener failed')
+  })
+  store.onEvent(({ event }) => {
+    if (event.type === 'gate.resolved') void orchestrator.cancelRun(runId)
+  })
+  assert.throws(() => orchestrator.resolveGate(answer), /listener failed/)
+  assert.equal(store.getRun(runId).status, 'cancelled')
+  assert.equal(starts.length, 0)
+  assert.deepEqual(live, events())
+})
+
+test('an interrupted older approval cannot bypass a new before revision', async (t) => {
+  const { store, db, runId, orchestrator, answer, snapshot } = await fixture(t)
+  const latest = store.createGate({ runId, taskId: 'a', phase: 'before', prompt: 'duplicate' })
+  // Older versions could persist approval before failing to update the task.
+  db.prepare("UPDATE gates SET status = 'approved', resolved_by = 'operator' WHERE id = ?").run(answer.gateId)
+  const before = snapshot()
+  assert.throws(
+    () => orchestrator.resolveGate({ ...answer, gateId: latest.id, decision: 'revise' }),
+    { code: 'CONFLICT' }
+  )
+  assert.deepEqual(snapshot(), before)
+})
 
 for (const conflict of [false, true]) {
   test(`two connections race to give ${conflict ? 'conflicting' : 'identical'} answers`, async (t) => {

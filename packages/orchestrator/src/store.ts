@@ -21,6 +21,9 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
 
+// A losing gate claim can briefly overlap the winner's follow-up writes.
+const WRITE_TIMEOUT_MS = 10
+
 export interface InternalTaskMeta {
   gateBefore?: boolean | { prompt?: string }
   gateAfter?: boolean | { prompt?: string }
@@ -29,11 +32,11 @@ export interface InternalTaskMeta {
 export class TrussStore {
   private readonly db: DatabaseSync
   private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
-  private publishing?: RuntimeEventEnvelope[]
+  private pendingEvents?: RuntimeEventEnvelope[]
+  private readonly pendingSchedules = new Map<string, (runId: string) => void>()
 
   constructor(dbPath: string) {
-    // A concurrent resolver may briefly hold the write lock during a claim or dispatch.
-    this.db = new DatabaseSync(dbPath, { timeout: 1000 })
+    this.db = new DatabaseSync(dbPath, { timeout: WRITE_TIMEOUT_MS })
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;')
     }
@@ -55,24 +58,36 @@ export class TrussStore {
     scope?: { runId?: string; workspaceId?: string }
   ): RuntimeEventEnvelope {
     const envelope = this.insertEvent(event, scope)
-    this.publishEvents([envelope])
+    this.publish(envelope)
     return envelope
   }
 
-  private publishEvents(events: RuntimeEventEnvelope[]): void {
+  private publish(...events: RuntimeEventEnvelope[]): void {
     // A listener can append another event while a committed batch is being delivered.
-    if (this.publishing) {
-      this.publishing.push(...events)
+    if (this.pendingEvents) {
+      this.pendingEvents.push(...events)
       return
     }
-    this.publishing = events
+    this.pendingEvents = events
+    const errors: unknown[] = []
     try {
       for (const event of events) {
-        for (const listener of this.eventListeners) listener(event)
+        for (const listener of this.eventListeners) {
+          try {
+            listener(event)
+          } catch (error) {
+            errors.push(error)
+          }
+        }
       }
     } finally {
-      this.publishing = undefined
+      this.pendingEvents = undefined
     }
+    // Scheduling can publish another batch. Finish cancellation listeners and detach this batch first.
+    const schedules = [...this.pendingSchedules]
+    this.pendingSchedules.clear()
+    for (const [runId, schedule] of schedules) schedule(runId)
+    if (errors.length) throw errors[0]
   }
 
   private insertEvent(
@@ -331,22 +346,33 @@ export class TrussStore {
     return rows.map((r) => this.mapTask(r))
   }
 
+  private withClaimTimeout<T>(claim: () => T): T {
+    // Limit the longer wait to competing claims and restore the default before callbacks.
+    this.db.exec('PRAGMA busy_timeout = 250')
+    try {
+      return claim()
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`)
+    }
+  }
+
   claimReadyTask(
     runId: string,
     taskId: string,
     expectedAttempts: number,
     dispatchId: string
   ): TaskRecord | undefined {
-    const row = this.db
-      .prepare(
-        `UPDATE tasks
-         SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
-             error = NULL, updated_at = ?
-         WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
-           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-         RETURNING *`
-      )
-      .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
+    const claim = this.db.prepare(
+      `UPDATE tasks
+       SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
+           error = NULL, updated_at = ?
+       WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+         AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+       RETURNING *`
+    )
+    const row = this.withClaimTimeout(() =>
+      claim.get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
+    )
     return row && this.mapTask(row)
   }
 
@@ -556,10 +582,13 @@ export class TrussStore {
     let resolved: GateRecord
     this.db.exec('BEGIN')
     try {
-      const row = this.db.prepare(
+      const claim = this.db.prepare(
         `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ?
          WHERE id = ? AND status = 'open' RETURNING *`
-      ).get(status, feedback, input.resolvedBy, new Date().toISOString(), gate.id)
+      )
+      const row = this.withClaimTimeout(() =>
+        claim.get(status, feedback, input.resolvedBy, new Date().toISOString(), gate.id)
+      )
       if (!row) {
         this.db.exec('ROLLBACK')
         return replay(this.getGate(gate.id))
@@ -579,11 +608,8 @@ export class TrussStore {
       throw error
     }
 
-    try {
-      this.publishEvents(events)
-    } finally {
-      onApplied?.(resolved.runId)
-    }
+    if (onApplied) this.pendingSchedules.set(resolved.runId, onApplied)
+    this.publish(...events)
     return resolved
   }
 
@@ -606,13 +632,14 @@ export class TrussStore {
     if (!this.matchesGateAttempt(gate, task)) {
       throw new TrussRpcError('CONFLICT', `Gate ${gate.id} belongs to a different attempt`)
     }
-    // An older open gate would prevent the scheduler from opening the revised request.
+    // An older open gate blocks reopening. An interrupted approval would bypass it.
     if (phase === 'before' && gate.status === 'revised') {
       const duplicate = this.db.prepare(
-        `SELECT 1 FROM gates WHERE run_id = ? AND task_id = ? AND phase = 'before' AND status = 'open'`
+        `SELECT 1 FROM gates WHERE run_id = ? AND task_id = ? AND phase = 'before'
+           AND status IN ('open', 'approved')`
       ).get(runId, taskId)
       if (duplicate) {
-        throw new TrussRpcError('CONFLICT', 'Cannot revise while another before gate is open')
+        throw new TrussRpcError('CONFLICT', 'Cannot reopen a before gate with an open or approved duplicate')
       }
     }
     return String(current.workspace_id)
