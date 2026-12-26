@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import {
-  copyFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync
+  copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -19,9 +21,9 @@ execFileSync('pnpm', ['build'], build)
 const dir = mkdtempSync(join(realpathSync(tmpdir()), 'truss-installed-'))
 const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir }
 const consumer = { cwd: dir, env, timeout: 90_000, killSignal: 'SIGKILL', encoding: 'utf8' }
-let daemon
+const children = new Set()
 process.on('exit', () => {
-  daemon?.kill('SIGKILL')
+  for (const child of children) child.kill('SIGKILL')
   rmSync(dir, { recursive: true, force: true })
 })
 process.on('SIGINT', () => process.exit(130))
@@ -83,61 +85,156 @@ function compile() {
   }
 }
 
-function parseMessage(output, command) {
-  // JSON syntax errors can include part of the generated token.
+async function launchDaemon(runtimeEnv, args) {
+  const child = spawn('./node_modules/.bin/trussd', [
+    '--host', '127.0.0.1', '--port', '0', ...args
+  ], { cwd: dir, env: runtimeEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+  children.add(child)
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const closed = once(child, 'close')
+  closed.then(() => children.delete(child), () => children.delete(child))
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 10_000)
   try {
-    return JSON.parse(output)
-  } catch {
-    throw new Error(`Invalid JSON from ${command}`)
+    const ready = await new Promise((resolveReady, rejectReady) => {
+      let settled = false
+      const check = () => {
+        if (settled || !stdout.trimEnd().endsWith('}')) return
+        settled = true
+        try {
+          resolveReady(JSON.parse(stdout))
+        } catch {
+          rejectReady(new Error('Invalid JSON from trussd'))
+        }
+      }
+      child.stdout.on('data', check)
+      closed.then(() => {
+        if (settled) return
+        settled = true
+        rejectReady(new Error('trussd exited before readiness'))
+      })
+      check()
+    })
+    clearTimeout(timeout)
+    return {
+      child, closed, ready,
+      stdout: () => stdout,
+      stderr: () => stderr
+    }
+  } catch (error) {
+    clearTimeout(timeout)
+    child.kill('SIGKILL')
+    await closed.catch(() => {})
+    throw error
   }
 }
 
-async function readReady() {
-  let output = ''
-  for await (const chunk of daemon.stdout) {
-    output += chunk
-    if (output.trimEnd().endsWith('}')) return parseMessage(output, 'trussd')
+async function stopDaemon(daemon) {
+  if (daemon.child.exitCode === null && daemon.child.signalCode === null) daemon.child.kill('SIGTERM')
+  const force = setTimeout(() => daemon.child.kill('SIGKILL'), 3_000)
+  const [code] = await daemon.closed.finally(() => clearTimeout(force))
+  assert.equal(code, 0, 'trussd did not shut down cleanly')
+}
+
+function readHandoffToken(ready, dataDir) {
+  assert.equal(Object.hasOwn(ready, 'token'), false, 'trussd readiness must not expose the token')
+  assert.equal(ready.tokenFile, join(dataDir, 'token'), 'Expected a tokenFile inside the data directory')
+  const fileMode = statSync(ready.tokenFile).mode & 0o777
+  assert.equal(fileMode, 0o600, 'Generated token file must be owner-only')
+  assert.equal(statSync(dataDir).mode & 0o077, 0, 'Data directory must be private')
+  const token = readFileSync(ready.tokenFile, 'utf8')
+  assert(token.length >= 32 && !/\s/.test(token), 'Unexpected generated token format')
+  return token
+}
+
+async function autoTokenSmoke(runtimeEnv) {
+  const dataDir = join(dir, 'data')
+  const daemon = await launchDaemon(runtimeEnv, ['--data-dir', dataDir, '--mock-workers'])
+  let token
+  try {
+    const ready = daemon.ready
+    assert(ready?.status === 'ready' && ready.nodeId && ready.fingerprint,
+      'Expected a ready trussd with a node identity')
+    assert(/^ws:\/\/127\.0\.0\.1:[1-9]\d*$/.test(ready.wsUrl))
+    token = readHandoffToken(ready, dataDir)
+    assert(!daemon.stdout().includes(token) && !daemon.stderr().includes(token),
+      'trussd output must not include the generated token')
+    const options = {
+      ...consumer, timeout: 15_000,
+      env: { ...runtimeEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: token }
+    }
+    const cli = spawnSync('./node_modules/.bin/truss', ['node', 'info'], options)
+    if (cli.error) throw cli.error
+    assert.equal(cli.status, 0, 'Installed truss node info failed')
+    assert(!cli.stdout.includes(token) && !cli.stderr.includes(token),
+      'CLI output must not include the auth token')
+    const info = JSON.parse(cli.stdout)
+    assert(info.nodeId === ready.nodeId, 'CLI and daemon node IDs differ')
+    assert(info.fingerprint === ready.fingerprint, 'CLI and daemon fingerprints differ')
+
+    const wrongToken = `synthetic-invalid-${randomBytes(8).toString('hex')}`
+    const failed = spawnSync('./node_modules/.bin/truss', ['node', 'info'], {
+      ...options,
+      env: { ...runtimeEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: wrongToken }
+    })
+    if (failed.error) throw failed.error
+    assert.notEqual(failed.status, 0, 'Installed CLI accepted an invalid token')
+    assert(!failed.stdout.includes(wrongToken) && !failed.stderr.includes(wrongToken) &&
+      !failed.stdout.includes(token) && !failed.stderr.includes(token),
+    'Failed CLI output must not include an auth token')
+
+    const sdk = spawnSync(process.execPath, ['consumer.mjs', ready.nodeId], options)
+    if (sdk.status !== 0) {
+      console.error(sdk.stderr?.replaceAll(token, '[redacted]'))
+      throw sdk.error ?? new Error('Installed SDK consumer failed')
+    }
+    assert(sdk.stdout.trim() === 'smoke completed', 'Missing SDK completion message')
+    assert(!sdk.stdout.includes(token) && !sdk.stderr.includes(token),
+      'SDK output must not include the auth token')
+  } finally {
+    await stopDaemon(daemon)
   }
-  throw new Error('trussd exited before readiness')
+  assert(!daemon.stdout().includes(token) && !daemon.stderr().includes(token),
+    'trussd shutdown output must not include the generated token')
+}
+
+async function explicitTokenSmoke(runtimeEnv) {
+  const dataDir = join(dir, 'explicit-data')
+  const sentinel = `synthetic-sentinel-${randomBytes(12).toString('hex')}`
+  const daemon = await launchDaemon(runtimeEnv, [
+    '--data-dir', dataDir, '--token', sentinel, '--mock-workers'
+  ])
+  try {
+    const ready = daemon.ready
+    assert(ready?.status === 'ready' && ready.nodeId && ready.fingerprint)
+    assert.equal(Object.hasOwn(ready, 'token'), false, 'trussd readiness must not expose the token')
+    assert.equal(Object.hasOwn(ready, 'tokenFile'), false, 'Explicit token must not write a handoff file')
+    assert(!existsSync(join(dataDir, 'token')), 'Explicit token must not be persisted')
+    assert(!daemon.stdout().includes(sentinel) && !daemon.stderr().includes(sentinel),
+      'trussd output must not include the explicit token')
+    const cli = spawnSync('./node_modules/.bin/truss', ['node', 'info'], {
+      ...consumer, timeout: 15_000,
+      env: { ...runtimeEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: sentinel }
+    })
+    if (cli.error) throw cli.error
+    assert.equal(cli.status, 0, 'Installed truss node info failed with explicit token')
+    assert(!cli.stdout.includes(sentinel) && !cli.stderr.includes(sentinel),
+      'CLI output must not include the explicit token')
+    assert.equal(JSON.parse(cli.stdout).nodeId, ready.nodeId)
+  } finally {
+    await stopDaemon(daemon)
+  }
+  assert(!daemon.stdout().includes(sentinel) && !daemon.stderr().includes(sentinel),
+    'trussd shutdown output must not include the explicit token')
 }
 
 async function smoke() {
   copyFileSync(join(import.meta.dirname, 'installed-imports.mjs'), join(dir, 'installed-imports.mjs'))
   const runtimeEnv = { ...env, NODE_OPTIONS: '--import=./installed-imports.mjs' }
-  daemon = spawn('./node_modules/.bin/trussd', [
-    '--host', '127.0.0.1', '--port', '0', '--data-dir', join(dir, 'data'), '--mock-workers'
-  ], { cwd: dir, env: runtimeEnv, stdio: ['ignore', 'pipe', 'ignore'] })
-  const closed = once(daemon, 'close')
-  const timeout = setTimeout(() => daemon.kill('SIGKILL'), 10_000)
-  try {
-    const ready = await Promise.race([readReady(), closed.then(() => null)])
-    clearTimeout(timeout)
-    assert(ready?.status === 'ready' && ready.nodeId && ready.fingerprint && ready.token,
-      'Expected a ready trussd with a node identity and token')
-    assert(/^ws:\/\/127\.0\.0\.1:[1-9]\d*$/.test(ready.wsUrl))
-    const options = {
-      ...consumer, timeout: 15_000,
-      env: { ...runtimeEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: ready.token }
-    }
-    const cli = spawnSync('./node_modules/.bin/truss', ['node', 'info'], options)
-    if (cli.error) throw cli.error
-    assert.equal(cli.status, 0, 'Installed truss node info failed')
-    const info = parseMessage(cli.stdout, 'truss node info')
-    assert(info.nodeId === ready.nodeId, 'CLI and daemon node IDs differ')
-    assert(info.fingerprint === ready.fingerprint, 'CLI and daemon fingerprints differ')
-    const sdk = spawnSync(process.execPath, ['consumer.mjs', ready.nodeId], options)
-    if (sdk.status !== 0) {
-      console.error(sdk.stderr?.replaceAll(ready.token, '[redacted]'))
-      throw sdk.error ?? new Error('Installed SDK consumer failed')
-    }
-    assert(sdk.stdout.trim() === 'smoke completed', 'Missing SDK completion message')
-  } finally {
-    clearTimeout(timeout)
-    daemon.kill('SIGTERM')
-    const force = setTimeout(() => daemon.kill('SIGKILL'), 3_000)
-    await closed.finally(() => clearTimeout(force))
-  }
-  assert.equal(daemon.exitCode, 0, 'trussd did not shut down cleanly')
+  await autoTokenSmoke(runtimeEnv)
+  await explicitTokenSmoke(runtimeEnv)
 }
 
 console.log('Packing and installing seven local Truss archives')

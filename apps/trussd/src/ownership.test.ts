@@ -22,7 +22,16 @@ function launch(t: TestContext, dir: string, port = '0') {
     let stdout = ''
     child.stdout.setEncoding('utf8').on('data', chunk => {
       stdout += chunk
-      if (stdout.endsWith('\n}\n')) resolve(JSON.parse(stdout))
+      if (stdout.endsWith('\n}\n')) {
+        try {
+          assert.doesNotMatch(stdout, /test-secret/, 'trussd readiness must not expose the token')
+          const parsed = JSON.parse(stdout)
+          assert.equal(Object.hasOwn(parsed, 'token'), false, 'trussd readiness must not include a token field')
+          resolve(parsed)
+        } catch (error) {
+          reject(error)
+        }
+      }
     })
     exited.then(() => resolve(undefined), reject)
   })
@@ -39,6 +48,7 @@ function launch(t: TestContext, dir: string, port = '0') {
       const [code, cause] = await exited
       if (signal === 'SIGKILL') assert.equal(cause, signal)
       else assert.equal(code, 0)
+      assert.doesNotMatch(stderr, /test-secret|PRIVATE KEY/)
     }
   }
 }

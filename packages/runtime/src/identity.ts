@@ -22,7 +22,7 @@ export function loadOrCreateNodeIdentity(dataDir?: string): NodeIdentity {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as NodeIdentity
       return parsed
     }
-    mkdirSync(dataDir, { recursive: true })
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     const identity = generateNodeIdentity()
     writeFileSync(filePath, JSON.stringify(identity, null, 2), { mode: 0o600 })
     return identity
