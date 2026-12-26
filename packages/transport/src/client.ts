@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createConnection, type Socket } from 'node:net'
 import WebSocket from 'ws'
 import {
-  NodeInfoSchema,
+  RPC_METHODS,
   RPC_PROTOCOL_VERSION,
   ServerWireFrameSchema,
   type NodeInfo,
@@ -24,6 +24,7 @@ export interface TrussRpcClientOptions {
 }
 
 interface PendingUnary {
+  method: UnaryRpcMethodName
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer?: NodeJS.Timeout
@@ -31,6 +32,7 @@ interface PendingUnary {
 }
 
 interface PendingStream {
+  method: StreamingRpcMethodName
   push: (chunk: unknown) => void
   end: (error?: Error) => void
   connection: RpcConnection
@@ -128,12 +130,8 @@ export class TrussRpcClient {
 
       this.assertCurrent(connection)
       if (this.mode) {
-        const result = NodeInfoSchema.safeParse(await this.requestOn(connection, 'node.info', {}))
+        const info = await this.requestOn(connection, 'node.info', {})
         this.assertCurrent(connection)
-        if (!result.success) {
-          throw new TrussRpcError('PEER_UNAVAILABLE', 'Invalid node.info RPC handshake')
-        }
-        const info = result.data
         if (info.protocolVersion !== RPC_PROTOCOL_VERSION) {
           throw new TrussRpcError(
             'PEER_UNAVAILABLE',
@@ -363,6 +361,7 @@ export class TrussRpcClient {
 
       signal?.addEventListener('abort', onAbort, { once: true })
       this.pendingUnary.set(id, {
+        method,
         connection,
         resolve: (value) => finish(undefined, value),
         reject: (error) => finish(error),
@@ -455,6 +454,7 @@ export class TrussRpcClient {
 
         signal?.addEventListener('abort', onAbort, { once: true })
         client.pendingStreams.set(id, {
+          method,
           connection,
           push: (chunk) => {
             queue.push(chunk as RpcStreamChunk<M>)
@@ -619,22 +619,53 @@ export class TrussRpcClient {
     this.dispatchFrame(parsed.data, connection)
   }
 
+  private invalidResponseError(method: string, kind: 'response' | 'stream chunk'): TrussRpcError {
+    return new TrussRpcError('INVALID_RESPONSE', `Invalid ${method} RPC ${kind}`)
+  }
+
+  private acceptsResult(method: UnaryRpcMethodName, value: unknown): boolean {
+    const spec = RPC_METHODS[method] as
+      | { result?: { safeParse(input: unknown): { success: boolean } } }
+      | undefined
+    return spec?.result?.safeParse(value).success === true
+  }
+
+  private acceptsChunk(method: StreamingRpcMethodName, value: unknown): boolean {
+    const spec = RPC_METHODS[method] as
+      | { chunk?: { safeParse(input: unknown): { success: boolean } } }
+      | undefined
+    return spec?.chunk?.safeParse(value).success === true
+  }
+
   private dispatchFrame(frame: ServerWireFrame, connection: RpcConnection): void {
     if (frame.kind === 'response') {
       const pending = this.pendingUnary.get(frame.id)
       if (!pending || pending.connection !== connection) return
       this.pendingUnary.delete(frame.id)
-      if (frame.ok) {
-        pending.resolve(frame.result)
-      } else {
+      if (!frame.ok) {
         pending.reject(new TrussRpcError(frame.error.code, frame.error.message, frame.error.data))
+        return
       }
+      if (!this.acceptsResult(pending.method, frame.result)) {
+        pending.reject(this.invalidResponseError(pending.method, 'response'))
+        return
+      }
+      pending.resolve(frame.result)
       return
     }
 
     if (frame.kind === 'stream_chunk') {
       const stream = this.pendingStreams.get(frame.id)
       if (!stream || stream.connection !== connection) return
+      if (!this.acceptsChunk(stream.method, frame.chunk)) {
+        stream.end(this.invalidResponseError(stream.method, 'stream chunk'))
+        try {
+          this.sendWireFrame(connection, { kind: 'cancel', id: frame.id })
+        } catch {
+          // The stream is already ended locally; a late cancel failure is harmless.
+        }
+        return
+      }
       stream.push(frame.chunk)
       return
     }

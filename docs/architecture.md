@@ -36,6 +36,7 @@ Upper-layer industry apps interact with Truss through three explicit contracts:
 ### 3.1 Control API (RPC Methods)
 
 All RPC calls are validated against `@truss/protocol` Zod schemas and return typed envelopes (`{ ok: true, result }` or `{ ok: false, error }`):
+Clients validate unary results and stream chunks against the same method schemas before delivery, preserving extra fields and ending only the affected call with `INVALID_RESPONSE` when data is malformed. Late frames for that call are ignored and the connection stays usable.
 
 - `node.info` — Node identity (`nodeId`, Ed25519 `fingerprint`, `name`, `capabilities`, registered `executors`). SDK and peer connections check `protocolVersion` before sending other requests. Application versions may differ.
 - `node.peers.connect` / `node.peers.disconnect` / `node.peers.list` — Manage remote `trussd` peer connections.
