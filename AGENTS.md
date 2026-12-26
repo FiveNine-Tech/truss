@@ -32,8 +32,8 @@ the task becomes `cancelled` before execution and `failed` after execution.
   untrusted input with the schema instead of casting it.
 - Use `.js` extensions for relative imports in TypeScript (NodeNext ESM).
 - Comment only when the code leaves the reason unclear. Prefer one line
-  explaining why. For example, `launchTask` marks a task running before it
-  awaits dispatch so another scheduling pass cannot launch it twice.
+  explaining why. For example, `launchTask` claims a ready task only if its
+  run is still running and its attempt count matches the scheduling snapshot.
 
 ## Verification
 

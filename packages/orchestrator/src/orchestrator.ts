@@ -276,20 +276,14 @@ export class TrussOrchestrator {
     this.checkRunConvergence(runId)
   }
 
-  private async launchTask(run: RunRecord, workspace: Workspace, task: TaskRecord): Promise<void> {
+  private async launchTask(run: RunRecord, workspace: Workspace, candidate: TaskRecord): Promise<void> {
     const dispatchId = `dsp_${randomUUID().slice(0, 12)}`
-    const nextAttempt = task.attempts + 1
-    const upstreamArtifacts = this.store.listArtifactsForTasks(run.id, task.dependsOn)
-
-    // Mark running immediately before awaiting runner so concurrent schedules do not double-dispatch.
-    this.store.updateTask(run.id, task.taskId, {
-      status: 'running',
-      currentDispatchId: dispatchId,
-      attempts: nextAttempt,
-      error: null
-    })
+    // A worker can reenter scheduling and start a retry before an earlier start returns.
+    const task = this.store.claimReadyTask(run.id, candidate.taskId, candidate.attempts, dispatchId)
+    if (!task) return
 
     try {
+      const upstreamArtifacts = this.store.listArtifactsForTasks(run.id, task.dependsOn)
       const { nodeId, handle } = await this.runner.startDispatch(
         {
           runId: run.id,
@@ -317,7 +311,7 @@ export class TrussOrchestrator {
         runId: run.id,
         taskId: task.taskId,
         nodeId,
-        attempt: nextAttempt
+        attempt: task.attempts
       })
       const latest = this.store.getTask(run.id, task.taskId)
       if (

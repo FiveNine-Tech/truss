@@ -306,6 +306,25 @@ export class TrussStore {
     return rows.map((r) => this.mapTask(r))
   }
 
+  claimReadyTask(
+    runId: string,
+    taskId: string,
+    expectedAttempts: number,
+    dispatchId: string
+  ): TaskRecord | undefined {
+    const row = this.db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
+             error = NULL, updated_at = ?
+         WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+         RETURNING *`
+      )
+      .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
+    return row && this.mapTask(row)
+  }
+
   updateTask(
     runId: string,
     taskId: string,
