@@ -20,6 +20,8 @@ export interface FederationCallbacks {
 
 export class FederationManager {
   private readonly peers = new Map<string, ConnectedPeer>()
+  // A disconnected node's ID must not become another peer's alias.
+  private readonly knownNodeIds = new Set<string>()
   private readonly callbacks: FederationCallbacks
 
   constructor(callbacks: FederationCallbacks = {}) {
@@ -68,6 +70,7 @@ export class FederationManager {
       }
     })
 
+    this.knownNodeIds.add(record.nodeId)
     this.peers.set(record.nodeId, { record, client })
     this.callbacks.onPeerConnected?.(record)
     return record
@@ -86,15 +89,22 @@ export class FederationManager {
     return [...this.peers.values()].map((p) => p.record)
   }
 
-  resolvePeer(executorKind: string, target?: TaskTarget): ConnectedPeer | null {
+  resolvePeer(executorKind: string, target?: TaskTarget, localName?: string): ConnectedPeer | null {
     const connected = [...this.peers.values()].filter((p) => p.record.status === 'connected')
 
     const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
-      const exact = connected.find(
-        (p) => p.record.nodeId === target.node || p.record.name === target.node
-      )
-      if (!exact) {
+      const node = target.node
+      let exact = this.peers.get(node)
+      if (!this.knownNodeIds.has(node)) {
+        const aliases = connected.filter((peer) => peer.record.name === node)
+        if (aliases.length > 1 || (aliases.length && node === localName)) {
+          throw new TrussRpcError('PEER_UNAVAILABLE', `Ambiguous node name "${node}". Use a node ID.`)
+        }
+        if (node === localName) return null
+        exact = aliases[0]
+      }
+      if (exact?.record.status !== 'connected') {
         throw new TrussRpcError('PEER_UNAVAILABLE', `Requested peer node not connected: ${target.node}`)
       }
       if (!exact.record.executors.includes(executorKind)) {

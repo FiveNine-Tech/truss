@@ -371,22 +371,15 @@ export class TrussRuntime {
     }
 
     const explicitTarget = params.target?.node
-    const wantsLocal =
-      explicitTarget === 'local' ||
-      explicitTarget === this.identity.nodeId ||
-      explicitTarget === this.name
-
-    // 1. Explicit remote peer target.
-    if (explicitTarget && !wantsLocal) {
-      const peer = this.federation.resolvePeer(params.executorKind, params.target)
-      if (!peer) {
-        throw new TrussRpcError('PEER_UNAVAILABLE', `Target node unavailable: ${explicitTarget}`)
+    if (explicitTarget && explicitTarget !== 'local' && explicitTarget !== this.identity.nodeId) {
+      const peer = this.federation.resolvePeer(params.executorKind, params.target, this.name)
+      if (peer) {
+        onAssigned?.(peer.record.nodeId)
+        return await this.federation.dispatchOnPeer(peer, params, onEvent)
       }
-      onAssigned?.(peer.record.nodeId)
-      return await this.federation.dispatchOnPeer(peer, params, onEvent)
     }
 
-    // 2. Check if local node satisfies executor + required capabilities.
+    // Check if local node satisfies executor + required capabilities.
     const localExecutor = this.executors.get(params.executorKind)
     const required = params.target?.requiredCapabilities ?? []
     const missing = this.missingCapabilities(required, localExecutor)
@@ -418,8 +411,8 @@ export class TrussRuntime {
       }
     }
 
-    // 3. Fallback to any connected peer that satisfies executor + capabilities.
-    if (!wantsLocal) {
+    // Only automatic placement can fall back to another node.
+    if (!explicitTarget) {
       const peer = this.federation.resolvePeer(params.executorKind, params.target)
       if (peer) {
         onAssigned?.(peer.record.nodeId)
