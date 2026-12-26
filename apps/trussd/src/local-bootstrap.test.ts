@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
+  rmSync, statSync, symlinkSync, writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 
 const daemonEntry = join(import.meta.dirname, 'index.js')
@@ -226,4 +230,225 @@ test('failed trussd startup does not leak or persist tokens', { timeout: 20000 }
   )
   assert.equal(explicitFail.stdout().trim(), '')
   await stopDaemon(owner)
+})
+
+function shortWritePreload(root: string, mode: 'repair' | 'fail'): string {
+  const path = join(root, `short-write-${mode}.mjs`)
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalOpenSync = fs.openSync
+const originalWriteSync = fs.writeSync
+const tokenFds = new Set()
+const written = new Set()
+fs.openSync = function (path, ...args) {
+  const fd = originalOpenSync.call(this, path, ...args)
+  const base = typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : ''
+  if (base === 'token' || base.startsWith('.token.')) tokenFds.add(fd)
+  return fd
+}
+fs.writeSync = function (fd, buffer, ...args) {
+  if (!tokenFds.has(fd)) return originalWriteSync.call(this, fd, buffer, ...args)
+  if (${JSON.stringify(mode)} === 'fail' && written.has(fd)) {
+    const error = new Error('simulated short write limit')
+    error.code = 'ENOSPC'
+    throw error
+  }
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer))
+  const capped = bytes.subarray(0, Math.min(7, bytes.length))
+  written.add(fd)
+  return originalWriteSync.call(this, fd, capped)
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+function assertNoTempFiles(directory: string): void {
+  assert.deepEqual(
+    readdirSync(directory).filter(name => name.endsWith('.tmp')),
+    [],
+    'Temporary handoff files must be cleaned up'
+  )
+}
+
+test('trussd refuses collisions and link targets without modifying them', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-token-collision-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const mode of ['ordinary', 'symlink', 'hardlink'] as const) {
+    const caseRoot = join(root, mode)
+    const dataDir = join(caseRoot, 'data')
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    const fixture = join(caseRoot, 'fixture.txt')
+    writeFileSync(fixture, 'unrelated fixture content\n', { mode: 0o644 })
+    chmodSync(fixture, 0o644)
+    const tokenPath = join(dataDir, 'token')
+    if (mode === 'ordinary') {
+      writeFileSync(tokenPath, 'unrelated ordinary token file\n', { mode: 0o644 })
+      chmodSync(tokenPath, 0o644)
+    } else if (mode === 'symlink') {
+      symlinkSync(fixture, tokenPath)
+    } else {
+      linkSync(fixture, tokenPath)
+    }
+    const beforeFixture = readFileSync(fixture, 'utf8')
+    const beforeFixtureMode = statSync(fixture).mode & 0o777
+    const daemon = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+    const ready = await daemon.ready
+    assert.equal(ready, undefined, `Collision (${mode}) must prevent readiness`)
+    const [code] = await daemon.exited
+    assert.equal(code, 1, `Collision (${mode}) must exit nonzero`)
+    assert.equal(daemon.stdout().trim(), '', `Collision (${mode}) must not print readiness`)
+    assert.equal(daemon.stderr().includes('unrelated fixture'), false, 'Errors must not dump file contents')
+    assert.equal(readFileSync(fixture, 'utf8'), beforeFixture, `Fixture changed for ${mode}`)
+    assert.equal(statSync(fixture).mode & 0o777, beforeFixtureMode, `Fixture mode changed for ${mode}`)
+    if (mode === 'ordinary') {
+      assert.equal(lstatSync(tokenPath).isFile(), true)
+      assert.equal(lstatSync(tokenPath).nlink, 1)
+      assert.equal(statSync(tokenPath).mode & 0o777, 0o644)
+      assert.equal(readFileSync(tokenPath, 'utf8'), 'unrelated ordinary token file\n')
+    } else if (mode === 'symlink') {
+      assert.equal(lstatSync(tokenPath).isSymbolicLink(), true)
+      assert.equal(readlinkSync(tokenPath), fixture)
+    } else {
+      assert.equal(lstatSync(tokenPath).isFile(), true)
+      assert.equal(lstatSync(tokenPath).nlink, 2)
+      assert.equal(readFileSync(tokenPath, 'utf8'), beforeFixture)
+    }
+    assertNoTempFiles(dataDir)
+  }
+})
+
+test('trussd rotates managed handoffs on restart and clears them for explicit tokens', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-rotate-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'data')
+  const first = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const firstReady = await first.ready
+  assert.ok(firstReady?.tokenFile)
+  const firstToken = readFileSync(firstReady.tokenFile!, 'utf8')
+  assert.equal(/^[A-Za-z0-9_-]{32}$/.test(firstToken), true)
+  await stopDaemon(first)
+
+  const second = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const secondReady = await second.ready
+  assert.ok(secondReady?.tokenFile)
+  assert.equal(secondReady.tokenFile, firstReady.tokenFile)
+  const secondToken = readFileSync(secondReady.tokenFile!, 'utf8')
+  assert.equal(/^[A-Za-z0-9_-]{32}$/.test(secondToken), true)
+  assert.notEqual(secondToken, firstToken, 'Restart must rotate the generated token')
+  const oldCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', secondReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: firstToken }),
+    encoding: 'utf8'
+  })
+  assert.notEqual(oldCli.status, 0, 'Rotated token must reject the previous token')
+  const newCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', secondReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: secondToken }),
+    encoding: 'utf8'
+  })
+  assert.equal(newCli.status, 0, 'Rotated token must authenticate')
+  await stopDaemon(second)
+  assertNoTempFiles(dataDir)
+
+  const explicitSentinel = `synthetic-explicit-${Date.now()}`
+  const explicit = spawnDaemon(t, [
+    '--data-dir', dataDir, '--port', '0', '--token', explicitSentinel
+  ])
+  const explicitReady = await explicit.ready
+  assert.ok(explicitReady)
+  assert.equal(Object.hasOwn(explicitReady, 'tokenFile'), false)
+  assert.equal(existsSync(join(dataDir, 'token')), false, 'Explicit token must clear prior managed handoff')
+  assert.equal(
+    explicit.stdout().includes(explicitSentinel) || explicit.stderr().includes(explicitSentinel),
+    false,
+    'Explicit restart must not echo its token'
+  )
+  const explicitCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', explicitReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: explicitSentinel }),
+    encoding: 'utf8'
+  })
+  assert.equal(explicitCli.status, 0, 'Explicit restart must authenticate')
+  await stopDaemon(explicit)
+})
+
+test('trussd preserves existing directory permissions and duplicate launches do not chmod', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-dir-mode-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const existing = join(root, 'existing')
+  mkdirSync(existing, { mode: 0o750 })
+  chmodSync(existing, 0o750)
+  const fresh = spawnDaemon(t, ['--data-dir', existing, '--port', '0'])
+  const freshReady = await fresh.ready
+  assert.ok(freshReady)
+  assert.equal(statSync(existing).mode & 0o777, 0o750, 'Existing directory permissions must be preserved')
+  await stopDaemon(fresh)
+
+  const owned = join(root, 'owned')
+  const owner = spawnDaemon(t, ['--data-dir', owned, '--port', '0'])
+  const ownerReady = await owner.ready
+  assert.ok(ownerReady?.tokenFile)
+  const tokenBefore = readFileSync(ownerReady.tokenFile!, 'utf8')
+  chmodSync(owned, 0o750)
+  for (const explicit of [false, true]) {
+    const args = ['--data-dir', owned, '--port', '0']
+    if (explicit) args.push('--token', `synthetic-loser-${Date.now()}`)
+    const loser = spawnDaemon(t, args)
+    const ready = await loser.ready
+    assert.equal(ready, undefined, 'Duplicate launch must fail ownership')
+    assert.equal((await loser.exited)[0], 1)
+    assert.equal(statSync(owned).mode & 0o777, 0o750, 'Failed lock must not change directory permissions')
+  }
+  assert.equal(readFileSync(ownerReady.tokenFile!, 'utf8'), tokenBefore, 'Owner handoff must remain intact')
+  const ownerCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', ownerReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: tokenBefore }),
+    encoding: 'utf8'
+  })
+  assert.equal(ownerCli.status, 0, 'Owner must remain responsive')
+  await stopDaemon(owner)
+})
+
+test('trussd completes short writes or fails without harming prior handoff', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-short-write-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const repairDir = join(root, 'repair')
+  const repair = spawnDaemon(t, ['--data-dir', repairDir, '--port', '0'], {
+    NODE_OPTIONS: `--import=${shortWritePreload(root, 'repair')}`
+  })
+  const repairReady = await repair.ready
+  assert.ok(repairReady?.tokenFile)
+  const repairedToken = readFileSync(repairReady.tokenFile!, 'utf8')
+  assert.equal(/^[A-Za-z0-9_-]{32}$/.test(repairedToken), true, 'Short writes must be completed')
+  const repairedCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', repairReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: repairedToken }),
+    encoding: 'utf8'
+  })
+  assert.equal(repairedCli.status, 0, 'Completed short-write token must authenticate')
+  await stopDaemon(repair)
+
+  const failDir = join(root, 'fail')
+  const initial = spawnDaemon(t, ['--data-dir', failDir, '--port', '0'])
+  const initialReady = await initial.ready
+  assert.ok(initialReady?.tokenFile)
+  const initialToken = readFileSync(initialReady.tokenFile!, 'utf8')
+  await stopDaemon(initial)
+  const initialMode = statSync(initialReady.tokenFile!).mode & 0o777
+
+  const failing = spawnDaemon(t, ['--data-dir', failDir, '--port', '0'], {
+    NODE_OPTIONS: `--import=${shortWritePreload(root, 'fail')}`
+  })
+  assert.equal(await failing.ready, undefined, 'Failed short write must prevent readiness')
+  assert.equal((await failing.exited)[0], 1)
+  assert.equal(readFileSync(initialReady.tokenFile!, 'utf8'), initialToken, 'Failed publish must preserve prior handoff')
+  assert.equal(statSync(initialReady.tokenFile!).mode & 0o777, initialMode, 'Failed publish must preserve mode')
+  assertNoTempFiles(failDir)
+  assert.equal(
+    failing.stdout().includes(initialToken) || failing.stderr().includes(initialToken),
+    false,
+    'Failed publish output must not include the token'
+  )
+
+  const recovered = spawnDaemon(t, ['--data-dir', failDir, '--port', '0'])
+  const recoveredReady = await recovered.ready
+  assert.ok(recoveredReady?.tokenFile)
+  assert.notEqual(readFileSync(recoveredReady.tokenFile!, 'utf8'), initialToken)
+  await stopDaemon(recovered)
 })

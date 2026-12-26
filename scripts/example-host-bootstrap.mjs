@@ -1,64 +1,137 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  readlinkSync, rmSync, statSync, symlinkSync, writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
-export async function verifyExampleHostBootstrap({ dir, env, label }) {
-  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
-  const dataDir = join(root, 'data')
-  const childEnv = { ...env }
-  delete childEnv.TRUSS_TOKEN
+function baseEnv(env, extra = {}) {
+  const childEnv = { ...env, ...extra }
+  if (!Object.hasOwn(extra, 'TRUSS_TOKEN')) delete childEnv.TRUSS_TOKEN
+  if (!Object.hasOwn(extra, 'NODE_OPTIONS')) delete childEnv.NODE_OPTIONS
+  return childEnv
+}
+
+function launchHost({ dir, env, dataDir, args = [], envExtra = {}, preload }) {
+  const extra = { ...envExtra }
+  if (preload) extra.NODE_OPTIONS = `--import=${preload}`
   const child = spawn(
     process.execPath,
-    ['dist/host.js', '--data-dir', dataDir, '--host', '127.0.0.1', '--port', '0'],
-    { cwd: dir, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+    ['dist/host.js', '--data-dir', dataDir, '--host', '127.0.0.1', '--port', '0', ...args],
+    { cwd: dir, env: baseEnv(env, extra), stdio: ['ignore', 'pipe', 'pipe'] }
   )
   let stdout = ''
   let stderr = ''
   child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
   const exited = once(child, 'close')
-  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
-  try {
-    const ready = await new Promise((resolve, reject) => {
-      const check = () => {
-        if (!stdout.trimEnd().endsWith('}')) return
-        try {
-          resolve(JSON.parse(stdout))
-        } catch {
-          reject(new Error(`Invalid ${label} readiness JSON`))
-        }
+  const ready = new Promise((resolve, reject) => {
+    const check = () => {
+      if (!stdout.trimEnd().endsWith('}')) return
+      try {
+        resolve(JSON.parse(stdout))
+      } catch {
+        reject(new Error('Invalid example host readiness JSON'))
       }
-      child.stdout.on('data', check)
-      exited.then(() => reject(new Error(`${label} host exited before readiness`)))
-      check()
-    })
+    }
+    child.stdout.on('data', check)
+    exited.then(() => resolve(undefined))
+    check()
+  })
+  return { child, exited, ready, stdout: () => stdout, stderr: () => stderr }
+}
+
+async function stopHost(host, signal = 'SIGTERM') {
+  if (host.child.exitCode === null && host.child.signalCode === null) host.child.kill(signal)
+  const [code] = await host.exited
+  return code
+}
+
+async function killHost(host) {
+  if (!host) return
+  if (host.child.exitCode === null && host.child.signalCode === null) host.child.kill('SIGKILL')
+  await host.exited.catch(() => {})
+}
+
+function assertNoTempFiles(directory) {
+  assert.deepEqual(
+    readdirSync(directory).filter(name => name.endsWith('.tmp')),
+    [],
+    'Temporary handoff files must be cleaned up'
+  )
+}
+
+function sdkProbe({ dir, env, ready, token }) {
+  const probe = [
+    "import { createTrussClient } from '@truss/sdk'",
+    "const client = await createTrussClient({ endpoint: process.env.TRUSS_URL, token: process.env.TRUSS_TOKEN, defaultTimeoutMs: 3000 })",
+    'const info = await client.node.info()',
+    'await client.close()',
+    'console.log(info.nodeId)'
+  ].join('; ')
+  return spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+    cwd: dir,
+    env: baseEnv(env, { TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: token }),
+    encoding: 'utf8'
+  })
+}
+
+function shortWritePreload(root, mode) {
+  const path = join(root, `short-write-${mode}.mjs`)
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalOpenSync = fs.openSync
+const originalWriteSync = fs.writeSync
+const tokenFds = new Set()
+const written = new Set()
+fs.openSync = function (path, ...args) {
+  const fd = originalOpenSync.call(this, path, ...args)
+  const base = typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : ''
+  if (base === 'token' || base.startsWith('.token.')) tokenFds.add(fd)
+  return fd
+}
+fs.writeSync = function (fd, buffer, ...args) {
+  if (!tokenFds.has(fd)) return originalWriteSync.call(this, fd, buffer, ...args)
+  if (${JSON.stringify(mode)} === 'fail' && written.has(fd)) {
+    const error = new Error('simulated short write limit')
+    error.code = 'ENOSPC'
+    throw error
+  }
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer))
+  const capped = bytes.subarray(0, Math.min(7, bytes.length))
+  written.add(fd)
+  return originalWriteSync.call(this, fd, capped)
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+async function checkAutoBootstrap({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  const host = launchHost({ dir, env, dataDir })
+  const timer = setTimeout(() => host.child.kill('SIGKILL'), 10_000)
+  try {
+    const ready = await host.ready
     clearTimeout(timer)
+    assert.ok(ready, `${label} host did not become ready`)
     assert.equal(ready.status, 'ready')
     assert.equal(Object.hasOwn(ready, 'token'), false, `${label} readiness must not expose the token`)
     assert.equal(typeof ready.tokenFile, 'string', `${label} host must report a tokenFile`)
     assert.equal(statSync(ready.tokenFile).mode & 0o777, 0o600, `${label} token file must be owner-only`)
-    assert.equal(statSync(dataDir).mode & 0o077, 0, `${label} data directory must be owner-only`)
+    assert.equal(statSync(dataDir).mode & 0o077, 0, `${label} new data directory must be owner-only`)
     const token = readFileSync(ready.tokenFile, 'utf8')
     assert.equal(/^[A-Za-z0-9_-]{32}$/.test(token), true, `${label} generated token format`)
     assert.equal(
-      stdout.includes(token) || stderr.includes(token),
+      host.stdout().includes(token) || host.stderr().includes(token),
       false,
       `${label} host output must not include the token`
     )
-    const probe = [
-      "import { createTrussClient } from '@truss/sdk'",
-      "const client = await createTrussClient({ endpoint: process.env.TRUSS_URL, token: process.env.TRUSS_TOKEN, defaultTimeoutMs: 3000 })",
-      'const info = await client.node.info()',
-      'await client.close()',
-      'console.log(info.nodeId)'
-    ].join('; ')
-    const sdk = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
-      cwd: dir,
-      env: { ...childEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: token },
-      encoding: 'utf8'
-    })
+    const sdk = sdkProbe({ dir, env, ready, token })
     if (sdk.error) throw sdk.error
     assert.equal(sdk.status, 0, `${label} SDK failed with the generated token`)
     assert.equal(sdk.stdout.trim(), ready.nodeId, `${label} SDK node ID differs`)
@@ -67,20 +140,214 @@ export async function verifyExampleHostBootstrap({ dir, env, label }) {
       false,
       `${label} SDK output must not include the token`
     )
-    child.kill('SIGTERM')
-    const [code] = await exited
-    assert.equal(code, 0, `${label} host did not shut down cleanly`)
+    assert.equal(await stopHost(host), 0, `${label} host did not shut down cleanly`)
     assert.equal(
-      stdout.includes(token) || stderr.includes(token),
+      host.stdout().includes(token) || host.stderr().includes(token),
       false,
       `${label} shutdown output must not include the token`
     )
+    assertNoTempFiles(dataDir)
   } finally {
     clearTimeout(timer)
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL')
-      await exited
-    }
+    await killHost(host)
     rmSync(root, { recursive: true, force: true })
   }
+}
+
+async function checkCollisions({ dir, env, label }) {
+  for (const mode of ['ordinary', 'symlink', 'hardlink']) {
+    const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+    const caseRoot = join(root, mode)
+    const dataDir = join(caseRoot, 'data')
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    const fixture = join(caseRoot, 'fixture.txt')
+    writeFileSync(fixture, 'unrelated fixture content\n', { mode: 0o644 })
+    chmodSync(fixture, 0o644)
+    const tokenPath = join(dataDir, 'token')
+    if (mode === 'ordinary') {
+      writeFileSync(tokenPath, 'unrelated ordinary token file\n', { mode: 0o644 })
+      chmodSync(tokenPath, 0o644)
+    } else if (mode === 'symlink') {
+      symlinkSync(fixture, tokenPath)
+    } else {
+      linkSync(fixture, tokenPath)
+    }
+    const beforeFixture = readFileSync(fixture, 'utf8')
+    const beforeFixtureMode = statSync(fixture).mode & 0o777
+    const host = launchHost({ dir, env, dataDir })
+    const timer = setTimeout(() => host.child.kill('SIGKILL'), 10_000)
+    try {
+      const ready = await host.ready
+      clearTimeout(timer)
+      assert.equal(ready, undefined, `${label} collision (${mode}) must prevent readiness`)
+      assert.equal((await host.exited)[0], 1, `${label} collision (${mode}) must exit nonzero`)
+      assert.equal(host.stdout().trim(), '', `${label} collision (${mode}) must not print readiness`)
+      assert.equal(readFileSync(fixture, 'utf8'), beforeFixture, `${label} fixture changed for ${mode}`)
+      assert.equal(statSync(fixture).mode & 0o777, beforeFixtureMode, `${label} fixture mode changed`)
+      if (mode === 'ordinary') {
+        assert.equal(lstatSync(tokenPath).isFile(), true)
+        assert.equal(lstatSync(tokenPath).nlink, 1)
+        assert.equal(statSync(tokenPath).mode & 0o777, 0o644)
+        assert.equal(readFileSync(tokenPath, 'utf8'), 'unrelated ordinary token file\n')
+      } else if (mode === 'symlink') {
+        assert.equal(lstatSync(tokenPath).isSymbolicLink(), true)
+        assert.equal(readlinkSync(tokenPath), fixture)
+      } else {
+        assert.equal(lstatSync(tokenPath).isFile(), true)
+        assert.equal(lstatSync(tokenPath).nlink, 2)
+        assert.equal(readFileSync(tokenPath, 'utf8'), beforeFixture)
+      }
+      assertNoTempFiles(dataDir)
+    } finally {
+      clearTimeout(timer)
+      await killHost(host)
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+}
+
+async function checkRotationAndExplicit({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let first
+  let second
+  let explicit
+  try {
+    first = launchHost({ dir, env, dataDir })
+    const firstReady = await first.ready
+    assert.ok(firstReady?.tokenFile, `${label} initial tokenFile missing`)
+    const firstToken = readFileSync(firstReady.tokenFile, 'utf8')
+    assert.equal(await stopHost(first), 0)
+    assertNoTempFiles(dataDir)
+
+    second = launchHost({ dir, env, dataDir })
+    const secondReady = await second.ready
+    assert.ok(secondReady?.tokenFile, `${label} rotated tokenFile missing`)
+    assert.equal(secondReady.tokenFile, firstReady.tokenFile)
+    const secondToken = readFileSync(secondReady.tokenFile, 'utf8')
+    assert.equal(/^[A-Za-z0-9_-]{32}$/.test(secondToken), true)
+    assert.notEqual(secondToken, firstToken, `${label} restart must rotate the token`)
+    const stale = sdkProbe({ dir, env, ready: secondReady, token: firstToken })
+    assert.notEqual(stale.status, 0, `${label} previous token must be rejected`)
+    const current = sdkProbe({ dir, env, ready: secondReady, token: secondToken })
+    assert.equal(current.status, 0, `${label} rotated token must authenticate`)
+    assert.equal(await stopHost(second), 0)
+
+    const sentinel = `synthetic-explicit-${Math.random().toString(36).slice(2)}`
+    explicit = launchHost({
+      dir, env, dataDir, envExtra: { TRUSS_TOKEN: sentinel }
+    })
+    const explicitReady = await explicit.ready
+    assert.ok(explicitReady, `${label} explicit host did not become ready`)
+    assert.equal(Object.hasOwn(explicitReady, 'token'), false)
+    assert.equal(Object.hasOwn(explicitReady, 'tokenFile'), false)
+    assert.equal(existsSync(join(dataDir, 'token')), false, `${label} explicit token must clear prior handoff`)
+    assert.equal(
+      explicit.stdout().includes(sentinel) || explicit.stderr().includes(sentinel),
+      false,
+      `${label} explicit output must not include the token`
+    )
+    const explicitSdk = sdkProbe({ dir, env, ready: explicitReady, token: sentinel })
+    assert.equal(explicitSdk.status, 0, `${label} explicit token must authenticate`)
+    assert.equal(await stopHost(explicit), 0)
+  } finally {
+    await killHost(first)
+    await killHost(second)
+    await killHost(explicit)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function checkShortWriteFailure({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let initial
+  let failing
+  try {
+    initial = launchHost({ dir, env, dataDir })
+    const initialReady = await initial.ready
+    assert.ok(initialReady?.tokenFile, `${label} initial tokenFile missing`)
+    const initialToken = readFileSync(initialReady.tokenFile, 'utf8')
+    const initialMode = statSync(initialReady.tokenFile).mode & 0o777
+    assert.equal(await stopHost(initial), 0)
+
+    const preload = shortWritePreload(root, 'fail')
+    failing = launchHost({ dir, env, dataDir, preload })
+    const failedReady = await failing.ready
+    assert.equal(failedReady, undefined, `${label} failed short write must prevent readiness`)
+    assert.equal((await failing.exited)[0], 1, `${label} failed short write must exit nonzero`)
+    assert.equal(
+      readFileSync(initialReady.tokenFile, 'utf8'),
+      initialToken,
+      `${label} failed publish must preserve prior handoff`
+    )
+    assert.equal(statSync(initialReady.tokenFile).mode & 0o777, initialMode)
+    assertNoTempFiles(dataDir)
+    assert.equal(
+      failing.stdout().includes(initialToken) || failing.stderr().includes(initialToken),
+      false,
+      `${label} failed publish output must not include the token`
+    )
+  } finally {
+    await killHost(initial)
+    await killHost(failing)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+function checkMemoryRejected({ dir, env, label }) {
+  const memoryPath = join(dir, ':memory:')
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = spawnSync(
+      process.execPath,
+      ['dist/host.js', '--data-dir', ':memory:', '--host', '127.0.0.1', '--port', '0'],
+      { cwd: dir, env: baseEnv(env), encoding: 'utf8', timeout: 10_000 }
+    )
+    if (result.error) throw result.error
+    assert.equal(result.status, 1, `${label} must reject :memory:`)
+    assert.equal(/:memory:|persistent/i.test(result.stderr), true, `${label} :memory: error must be explicit`)
+    assert.equal(existsSync(memoryPath), false, `${label} must not create :memory: paths`)
+  }
+}
+
+async function checkPermissions({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const existing = join(root, 'existing')
+  mkdirSync(existing, { mode: 0o750 })
+  chmodSync(existing, 0o750)
+  let host
+  let loser
+  try {
+    host = launchHost({ dir, env, dataDir: existing })
+    const ready = await host.ready
+    assert.ok(ready, `${label} host did not start on existing directory`)
+    assert.equal(statSync(existing).mode & 0o777, 0o750, `${label} must preserve existing directory mode`)
+    const token = readFileSync(ready.tokenFile, 'utf8')
+    const sentinel = `synthetic-loser-${Math.random().toString(36).slice(2)}`
+    loser = launchHost({ dir, env, dataDir: existing, envExtra: { TRUSS_TOKEN: sentinel } })
+    assert.equal(await loser.ready, undefined, `${label} duplicate host must not become ready`)
+    assert.equal((await loser.exited)[0], 1)
+    assert.equal(statSync(existing).mode & 0o777, 0o750, `${label} failed lock must not change directory mode`)
+    assert.equal(
+      loser.stdout().includes(sentinel) || loser.stderr().includes(sentinel),
+      false,
+      `${label} failed duplicate must not echo its token`
+    )
+    const sdk = sdkProbe({ dir, env, ready, token })
+    assert.equal(sdk.status, 0, `${label} owner must remain responsive after duplicate launch`)
+    assert.equal(await stopHost(host), 0)
+  } finally {
+    await killHost(loser)
+    await killHost(host)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+export async function verifyExampleHostBootstrap({ dir, env, label }) {
+  checkMemoryRejected({ dir, env, label })
+  await checkAutoBootstrap({ dir, env, label })
+  await checkPermissions({ dir, env, label })
+  await checkCollisions({ dir, env, label })
+  await checkRotationAndExplicit({ dir, env, label })
+  await checkShortWriteFailure({ dir, env, label })
 }

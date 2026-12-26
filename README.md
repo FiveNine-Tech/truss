@@ -143,8 +143,14 @@ The script checks four-part CSV validation, review revision, restart and cursor 
 Pass the auth token explicitly with `--token` / `TRUSS_TOKEN`, or omit it to let
 `trussd` generate one. A generated token is written to an owner-only `token`
 file in the data directory (or a private temporary directory for an ephemeral
-node), and the readiness JSON reports its path as `tokenFile`. Readiness, logs,
-connection output and errors never include the token value.
+node), and the readiness JSON reports its path as `tokenFile`. The handoff is
+written to an exclusive temporary file and atomically published by the owner;
+managed files rotate on restart, while collisions or links at the token path are
+rejected without modifying them. Readiness, logs, connection output and errors
+never include the token value. New data directories are created `0700` and
+handoff files `0600`; existing directories keep their permissions. Local file
+modes apply on POSIX; Windows relies on local ACLs, and explicit command-line
+tokens can remain visible to local process listings.
 
 ```bash
 # Terminal 1: start a headless node with built-in mock workers enabled

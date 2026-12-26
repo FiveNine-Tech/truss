@@ -62,7 +62,7 @@ Industry packages register domain-specific executors without touching core code:
 - **Unix Domain Socket / Named Pipe (`unix://` / `pipe://`)**: Local same-machine IPC without TCP port contention.
 - Both transports share the exact same JSON-frame multiplexing protocol supporting concurrent unary requests, long-lived server-to-client streams, and cancellation.
 
-`trussd` and the example hosts accept an explicit token through `--token` or `TRUSS_TOKEN`. Without one they generate a token and write it to an owner-only `token` file in the private data directory (or a private temporary directory for ephemeral nodes); readiness JSON reports only `tokenFile`. Normal logs, startup and connection output, and error paths never contain token values.
+`trussd` and the example hosts accept an explicit token through `--token` or `TRUSS_TOKEN`. Without one they generate a token and write it to an owner-only `token` file in the data directory (or a private temporary directory for ephemeral nodes); readiness JSON reports only `tokenFile`. Publication uses an exclusive owner-only temporary file with a complete write, sync and close before atomic replacement. Managed handoffs rotate on restart; unrelated files, symlinks and hard links at the token path are rejected without modification. Normal logs, startup and connection output, and error paths never contain token values. New data directories are created `0700` and files `0600`; existing directory permissions are preserved, so lock failures never chmod storage owned by another process. POSIX modes do not establish Windows ACL protection, and explicit CLI arguments can remain visible in process listings or shell history.
 
 ---
 

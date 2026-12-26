@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { createMockWorkersPlugin, TrussRuntime, writeLocalTokenFile } from '@truss/runtime'
+import {
+  createMockWorkersPlugin, removeManagedLocalTokenFile, TrussRuntime, writeLocalTokenFile
+} from '@truss/runtime'
 
 const rawArgs = process.argv.slice(2)
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
@@ -82,6 +84,8 @@ if (generatedToken) {
     if (ephemeralTokenDir) rmSync(ephemeralTokenDir, { recursive: true, force: true })
     throw error
   }
+} else if (dataDir) {
+  removeManagedLocalTokenFile(dataDir)
 }
 
 const shutdown = async (signal: string): Promise<void> => {

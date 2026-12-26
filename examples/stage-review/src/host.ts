@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { TrussRuntime, writeLocalTokenFile } from '@truss/runtime'
+import { removeManagedLocalTokenFile, TrussRuntime, writeLocalTokenFile } from '@truss/runtime'
 import { createStagePlugin } from './workers.js'
 
 const { values } = parseArgs({
@@ -17,6 +17,9 @@ const { values } = parseArgs({
 
 const dataDir = values['data-dir']
 if (!dataDir) throw new Error('--data-dir is required')
+if (dataDir === ':memory:') {
+  throw new Error('Stage host requires a persistent --data-dir; :memory: is not supported')
+}
 const hostDataDir = dataDir
 
 const configuredToken = values.token ?? process.env.TRUSS_TOKEN
@@ -46,6 +49,8 @@ if (generatedToken) {
     await runtime.close().catch(() => {})
     throw error
   }
+} else {
+  removeManagedLocalTokenFile(hostDataDir)
 }
 
 let closing = false
