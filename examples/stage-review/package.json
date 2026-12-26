@@ -1,0 +1,18 @@
+{
+  "name": "@truss/example-stage-review",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stage shot-list review example using installed Truss packages: CSV normalization, human approval and approved export.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@truss/protocol": "workspace:*",
+    "@truss/runtime": "workspace:*",
+    "@truss/sdk": "workspace:*"
+  }
+}
