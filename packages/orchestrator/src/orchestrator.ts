@@ -46,11 +46,15 @@ function isActiveDispatch(task: TaskRecord, dispatchId: string): boolean {
   )
 }
 
+interface DispatchQuestions {
+  current?: { id: string }
+}
+
 export class TrussOrchestrator {
   private readonly store: TrussStore
   private readonly runner: DispatchRunner
   private readonly hooks: OrchestratorHooks
-  private readonly activeHandles = new Map<string, WorkerHandle>()
+  private readonly activeHandles = new Map<string, { handle: WorkerHandle, questions: DispatchQuestions }>()
 
   constructor(store: TrussStore, runner: DispatchRunner, hooks: OrchestratorHooks = {}) {
     this.store = store
@@ -80,7 +84,7 @@ export class TrussOrchestrator {
       this.store.cancelRun(runId, reason, (dispatches) => {
         // Detach before listeners can emit a terminal callback and remove the handle.
         for (const dispatchId of dispatches) {
-          const handle = this.activeHandles.get(dispatchId)
+          const handle = this.activeHandles.get(dispatchId)?.handle
           this.activeHandles.delete(dispatchId)
           if (handle) handles.push(handle)
         }
@@ -101,12 +105,18 @@ export class TrussOrchestrator {
     if (!task.currentDispatchId) {
       throw new TrussRpcError('CONFLICT', `Task ${taskId} has no active dispatch`)
     }
-    const handle = this.activeHandles.get(task.currentDispatchId)
-    if (!handle || !handle.sendInput) {
+    const active = this.activeHandles.get(task.currentDispatchId)
+    const handle = active?.handle
+    if (!active || !handle?.sendInput) {
       throw new TrussRpcError('CONFLICT', `Active worker for task ${taskId} does not accept input`)
     }
+    const question = active.questions.current
+    const replyTo = message.replyToQuestionId
     await handle.sendInput(message)
-    if (task.status === 'paused_question') {
+    if (
+      task.status === 'paused_question' && question && active.questions.current === question &&
+      (replyTo === undefined || replyTo === question.id)
+    ) {
       this.store.resumeAfterInput(run.workspaceId, runId, taskId, task.currentDispatchId)
     }
     return { delivered: true }
@@ -121,7 +131,7 @@ export class TrussOrchestrator {
   async close(): Promise<void> {
     const handles = [...this.activeHandles.values()]
     this.activeHandles.clear()
-    await Promise.allSettled(handles.map((h) => h.cancel('Runtime shutting down')))
+    await Promise.allSettled(handles.map(({ handle }) => handle.cancel('Runtime shutting down')))
   }
 
   private cancelBlockedTasks(run: RunRecord, byId: Map<string, TaskRecord>): void {
@@ -224,6 +234,7 @@ export class TrussOrchestrator {
     }
     if (!task) return
 
+    const questions: DispatchQuestions = {}
     // Older runners first report placement with an event or the returned handle.
     let awaitingPlacement = true
     let ended = false
@@ -272,7 +283,7 @@ export class TrussOrchestrator {
             if (!place(eventNodeId)) return
             ended = terminal
             void this.handleWorkerEvent(
-              run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event
+              run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event, questions
             ).catch((error) => {
               const message = `Dispatch ${dispatchId}: ${error}`
               if (terminal) this.reportSettlementError(dispatchId, message)
@@ -288,7 +299,7 @@ export class TrussOrchestrator {
       )
       if (ended) return
       if (place(nodeId)) {
-        this.activeHandles.set(dispatchId, handle)
+        this.activeHandles.set(dispatchId, { handle, questions })
       } else {
         ended = true
         await handle.cancel('Dispatch cancelled during startup')
@@ -327,11 +338,17 @@ export class TrussOrchestrator {
     taskId: string,
     dispatchId: string,
     nodeId: string,
-    event: WorkerEvent
+    event: WorkerEvent,
+    questions: DispatchQuestions
   ): Promise<void> {
+    // Listeners can reenter before appendEvent returns. IDs and timestamps may repeat.
+    const question = event.type === 'question' ? { id: event.questionId } : undefined
     this.store.appendEvent(
       { type: 'worker.event', runId, taskId, dispatchId, nodeId, event },
-      { runId, workspaceId }
+      { runId, workspaceId },
+      () => {
+        if (question) questions.current = question
+      }
     )
 
     // A worker.event listener may have cancelled the run.
@@ -350,7 +367,8 @@ export class TrussOrchestrator {
       return
     }
 
-    if (event.type === 'question') {
+    if (question) {
+      if (questions.current !== question) return
       this.store.updateTask(runId, taskId, { status: 'paused_question' })
       this.store.appendEvent(
         {
