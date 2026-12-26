@@ -68,6 +68,16 @@ export class TrussRuntime {
         },
         onPeerDisconnected: (nodeId) => {
           this.store.appendEvent({ type: 'peer.disconnected', nodeId })
+        },
+        onDispatchCallbackError: (error, context) => {
+          const cause = context.event.type === 'failed'
+            ? ` (${context.event.code}: ${context.event.message})`
+            : ''
+          const detail = error instanceof Error ? error.message : String(error)
+          this.orchestrator.reportDispatchError(
+            context.dispatchId,
+            `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${detail}`
+          )
         }
       })
 

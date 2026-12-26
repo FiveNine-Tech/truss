@@ -245,10 +245,18 @@ export class TrussOrchestrator {
       return active()
     }
     const failStart = (error: unknown) => {
-      if (!active()) return
-      ended = true
-      const message = error instanceof Error ? error.message : String(error)
-      this.handleDispatchFailure(run.id, run.workspaceId, task.taskId, dispatchId, message, false)
+      const cause = error instanceof Error ? error.message : String(error)
+      try {
+        if (!active()) return
+        ended = true
+        this.handleDispatchFailure(run.id, run.workspaceId, task.taskId, dispatchId, cause, false)
+      } catch (failure) {
+        const detail = failure instanceof Error ? failure.message : String(failure)
+        this.reportSettlementError(
+          dispatchId,
+          `Dispatch ${dispatchId} start failure (${cause}): ${detail}`
+        )
+      }
     }
 
     try {
@@ -265,22 +273,31 @@ export class TrussOrchestrator {
           upstreamArtifacts
         },
         (event, eventNodeId) => {
+          const terminal = event.type === 'completed' || event.type === 'failed'
+          // Even a prior write fault that blocks placement cannot keep input open.
+          if (terminal) this.activeHandles.delete(dispatchId)
+          const detail = event.type === 'failed'
+            ? ` (${event.code}: ${event.message})`
+            : ` (${event.type})`
           try {
-            const terminal = event.type === 'completed' || event.type === 'failed'
-            // Even a prior write fault that blocks placement cannot keep input open.
-            if (terminal) this.activeHandles.delete(dispatchId)
             if (!place(eventNodeId)) return
             ended = terminal
-            void this.handleWorkerEvent(
-              run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event, questions
-            ).catch((error) => {
-              const message = `Dispatch ${dispatchId}: ${error}`
-              if (terminal) this.reportSettlementError(dispatchId, message)
-              else process.emitWarning(message)
-            })
           } catch (error) {
-            failStart(error)
+            ended = terminal
+            const reason = error instanceof Error ? error.message : String(error)
+            this.reportSettlementError(
+              dispatchId,
+              `Dispatch ${dispatchId} ${event.type} delivery failed${detail}: ${reason}`
+            )
+            return
           }
+          void this.handleWorkerEvent(
+            run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event, questions
+          ).catch((error) => {
+            const message = `Dispatch ${dispatchId}: ${error}${detail}`
+            if (terminal) this.reportSettlementError(dispatchId, message)
+            else process.emitWarning(message)
+          })
         },
         (nodeId) => {
           if (!place(nodeId)) throw new TrussRpcError('CONFLICT', 'Dispatch no longer active')
@@ -310,6 +327,10 @@ export class TrussOrchestrator {
       this.reportSettlementError(dispatchId, message)
       return false
     }
+  }
+
+  reportDispatchError(dispatchId: string, message: string): void {
+    this.reportSettlementError(dispatchId, message)
   }
 
   private reportSettlementError(dispatchId: string, message: string): void {

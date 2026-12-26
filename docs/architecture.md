@@ -47,7 +47,7 @@ Clients validate unary results and stream chunks against the same method schemas
 - `artifact.list` / `artifact.get` / `artifact.annotate` — Inspect produced artifacts and attach domain-specific review annotations.
 - `mailbox.send` / `mailbox.list` — Send and read structured inter-agent messages within a run.
 - `events.subscribe` (Streaming RPC) — Real-time ordered event stream with cursor replay (`afterSeq`). If sending an event throws synchronously, the server sends a stream error frame to end only that subscription. If sending the error frame also throws, the server closes that connection. Other connections stay open. Reconnect with the last received sequence to replay missed events.
-- `federation.dispatch` (Internal peer-to-peer streaming RPC) — Executes a task on a remote `trussd` peer and streams `WorkerEvent`s back to the coordinator node. A dispatch stream that errors or closes before a terminal `WorkerEvent` fails with non-retryable `PEER_STREAM_ERROR` and an outcome-unknown diagnostic, even when the peer remains connected.
+- `federation.dispatch` (Internal peer-to-peer streaming RPC) — Executes a task on a remote `trussd` peer and streams `WorkerEvent`s back to the coordinator node. A dispatch stream that errors or closes before a terminal `WorkerEvent` fails once with non-retryable `PEER_STREAM_ERROR` and an outcome-unknown diagnostic, even when the peer remains connected; late events after a terminal event are ignored. Local callback or recording failures stay local and are reported through the settlement diagnostic without retrying or fabricating a terminal state.
 
 ### 3.2 Extension SPI (`TrussPlugin` & `WorkerExecutor`)
 
@@ -86,7 +86,7 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - Downstream workers receive all artifacts from each dependency’s final successful dispatch after any required approval. Earlier drafts remain available through `artifact.list`.
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
 - Retrying `gate.resolve` with the same gate ID, decision, feedback and actor returns the stored answer without new events or dispatches. The actor defaults to `operator`. Omitted feedback differs from an empty string. A conflicting answer or a stale open gate returns `CONFLICT`.
-- Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`. A federated stream loss without a terminal event does not retry: the original attempt, node and dispatch remain recorded, and reconnect, restart recovery and `run.submit` replay do not re-execute it. Check external effects before resubmitting.
+- Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`. A federated stream loss without a terminal event does not retry: the original attempt, node and dispatch remain recorded, and reconnect, restart recovery and `run.submit` replay do not re-execute it. Check external effects before resubmitting. A local delivery or recording fault leaves the active attempt diagnosable and cancellable or recoverable, never overwriting a committed terminal state.
 
 ### Idempotent submission
 

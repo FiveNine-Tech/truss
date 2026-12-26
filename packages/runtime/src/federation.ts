@@ -15,9 +15,20 @@ interface ConnectedPeer {
   client: TrussRpcClient
 }
 
+export interface DispatchCallbackErrorContext {
+  dispatchId: string
+  event: WorkerEvent
+  nodeId: string
+}
+
 export interface FederationCallbacks {
   onPeerConnected?(peer: PeerNode): void
   onPeerDisconnected?(nodeId: string): void
+  onDispatchCallbackError?(error: unknown, context: DispatchCallbackErrorContext): void
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 export class FederationManager {
@@ -178,32 +189,48 @@ export class FederationManager {
       { signal: controller.signal }
     )
 
+    const nodeId = peer.record.nodeId
     let receivedTerminal = false
+    let unknownReported = false
+    const deliver = (event: WorkerEvent): void => {
+      try {
+        onEvent(event, nodeId)
+      } catch (error) {
+        this.reportCallbackError(error, { dispatchId: params.dispatchId, event, nodeId })
+      }
+    }
     const failUnknown = (detail: string): void => {
       // Without a terminal event, remote work may already have executed.
-      if (controller.signal.aborted || receivedTerminal) return
-      onEvent(
-        {
-          type: 'failed',
-          code: 'PEER_STREAM_ERROR',
-          message: `Remote outcome unknown; verify external effects before resubmitting: ${detail}`,
-          retryable: false,
-          ts: Date.now()
-        },
-        peer.record.nodeId
-      )
+      if (controller.signal.aborted || receivedTerminal || unknownReported) return
+      unknownReported = true
+      deliver({
+        type: 'failed',
+        code: 'PEER_STREAM_ERROR',
+        message: `Remote outcome unknown; verify external effects before resubmitting: ${detail}`,
+        retryable: false,
+        ts: Date.now()
+      })
     }
     void (async () => {
-      try {
-        for await (const workerEvent of stream) {
-          if (workerEvent.type === 'completed' || workerEvent.type === 'failed') {
-            receivedTerminal = true
-          }
-          onEvent(workerEvent, peer.record.nodeId)
+      const iterator = stream[Symbol.asyncIterator]()
+      while (true) {
+        let next: IteratorResult<WorkerEvent>
+        try {
+          next = await iterator.next()
+        } catch (error) {
+          failUnknown(errorMessage(error))
+          return
         }
-        failUnknown('dispatch stream ended without a terminal event')
-      } catch (error) {
-        failUnknown(error instanceof Error ? error.message : String(error))
+        if (next.done) {
+          failUnknown('dispatch stream ended without a terminal event')
+          return
+        }
+        if (receivedTerminal) continue
+        const workerEvent = next.value
+        if (workerEvent.type === 'completed' || workerEvent.type === 'failed') {
+          receivedTerminal = true
+        }
+        deliver(workerEvent)
       }
     })()
 
@@ -224,6 +251,25 @@ export class FederationManager {
     }
 
     return { nodeId: peer.record.nodeId, handle }
+  }
+
+  private reportCallbackError(error: unknown, context: DispatchCallbackErrorContext): void {
+    if (this.callbacks.onDispatchCallbackError) {
+      try {
+        this.callbacks.onDispatchCallbackError(error, context)
+        return
+      } catch (hookError) {
+        process.emitWarning(
+          `Dispatch ${context.dispatchId} callback error handler failed: ${errorMessage(hookError)}`
+        )
+      }
+    }
+    const cause = context.event.type === 'failed'
+      ? ` (${context.event.code}: ${context.event.message})`
+      : ''
+    process.emitWarning(
+      `Dispatch ${context.dispatchId} ${context.event.type} delivery failed${cause}: ${errorMessage(error)}`
+    )
   }
 
   async closeAll(): Promise<void> {

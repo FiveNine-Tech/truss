@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { FederationManager } from './federation.js'
+import { FederationManager, type DispatchCallbackErrorContext } from './federation.js'
 import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
 import type { WorkerEvent } from '@truss/protocol'
 
@@ -159,6 +159,8 @@ test('a terminal peer event suppresses a later stream failure', { timeout: 5000 
       }),
       'federation.dispatch': async (_params, emit) => {
         emit({ type: 'completed', summary: 'done', ts: 1 })
+        emit({ type: 'progress', percent: 90, stage: 'late', ts: 2 })
+        emit({ type: 'failed', code: 'LATE', message: 'late failure', retryable: true, ts: 3 })
         handlerDone = true
         throw new Error('late stream fault')
       },
@@ -192,6 +194,218 @@ test('a terminal peer event suppresses a later stream failure', { timeout: 5000 
   }
   await delay(50)
   assert.deepEqual(events.map((event) => event.type), ['completed'])
+  assert.equal(peer.client.isConnected, true)
+  await handle.cancel()
+})
+
+test('callback failure on an empty stream reports once with the original cause', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async () => {},
+      'federation.cancel': () => ({ cancelled: true })
+    }
+  })
+  await server.start()
+  const errors: { error: unknown; context: DispatchCallbackErrorContext }[] = []
+  const attempted: WorkerEvent[] = []
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  const federation = new FederationManager({
+    onDispatchCallbackError: (error, context) => errors.push({ error, context })
+  })
+  t.after(async () => {
+    process.off('unhandledRejection', onUnhandled)
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const { handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run', taskId: 'task', dispatchId: 'dispatch', executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {}, upstreamArtifacts: []
+  }, (event) => {
+    attempted.push(event)
+    throw new Error('observer')
+  })
+
+  const deadline = performance.now() + 1000
+  while (errors.length < 1) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for callback error')
+    await delay(5)
+  }
+  await delay(30)
+  assert.equal(attempted.length, 1)
+  const failure = attempted[0]!
+  assert.equal(failure.type, 'failed')
+  if (failure.type === 'failed') {
+    assert.equal(failure.code, 'PEER_STREAM_ERROR')
+    assert.equal(failure.retryable, false)
+    assert.match(failure.message, /outcome unknown/i)
+    assert.match(failure.message, /without a terminal event/i)
+  }
+  assert.equal(errors.length, 1)
+  assert.ok(errors[0]!.error instanceof Error)
+  assert.equal((errors[0]!.error as Error).message, 'observer')
+  assert.equal(errors[0]!.context.dispatchId, 'dispatch')
+  assert.equal(errors[0]!.context.nodeId, 'remote')
+  assert.equal(errors[0]!.context.event, failure)
+  assert.deepEqual(unhandled, [])
+  assert.equal(peer.client.isConnected, true)
+  await handle.cancel()
+})
+
+for (const terminal of ['completed', 'failed'] as const) {
+  test(`callback failure on a received ${terminal} terminal reports once without an unknown failure`, { timeout: 5000 }, async (t) => {
+    const token = 'test'
+    const server = new TrussRpcServer({
+      token,
+      ws: { port: 0 },
+      handlers: {
+        'node.info': () => ({
+          nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+          capabilities: [], executors: ['test'], startedAt: ''
+        }),
+        'federation.dispatch': async (_params, emit) => {
+          if (terminal === 'completed') {
+            emit({ type: 'completed', summary: 'done', ts: 1 })
+          } else {
+            emit({
+              type: 'failed', code: 'EXPLICIT', message: 'remote failure',
+              retryable: true, ts: 1
+            })
+          }
+        },
+        'federation.cancel': () => ({ cancelled: true })
+      }
+    })
+    await server.start()
+    const errors: { error: unknown; context: DispatchCallbackErrorContext }[] = []
+    const attempted: WorkerEvent[] = []
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const federation = new FederationManager({
+      onDispatchCallbackError: (error, context) => errors.push({ error, context })
+    })
+    t.after(async () => {
+      process.off('unhandledRejection', onUnhandled)
+      await federation.closeAll()
+      await server.stop()
+    })
+
+    await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+    const peer = federation.resolvePeer('test')
+    assert.ok(peer)
+    const { handle } = await federation.dispatchOnPeer(peer, {
+      runId: 'run', taskId: 'task', dispatchId: 'dispatch', executorKind: 'test',
+      workspace: {
+        id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+        rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+      },
+      input: {}, upstreamArtifacts: []
+    }, (event) => {
+      attempted.push(event)
+      throw new Error('observer')
+    })
+
+    const deadline = performance.now() + 1000
+    while (errors.length < 1) {
+      if (performance.now() >= deadline) throw new Error('Timed out waiting for callback error')
+      await delay(5)
+    }
+    await delay(40)
+    assert.deepEqual(attempted.map((event) => event.type), [terminal])
+    assert.equal(attempted[0]!.type, terminal)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0]!.context.event, attempted[0])
+    if (terminal === 'failed' && errors[0]!.context.event.type === 'failed') {
+      assert.equal(errors[0]!.context.event.code, 'EXPLICIT')
+      assert.equal(errors[0]!.context.event.message, 'remote failure')
+    }
+    assert.deepEqual(unhandled, [])
+    assert.equal(peer.client.isConnected, true)
+    await handle.cancel()
+  })
+}
+
+test('callback failure on a stream error reports the remote cause once', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async () => {
+        throw new Error('remote stream fault')
+      },
+      'federation.cancel': () => ({ cancelled: true })
+    }
+  })
+  await server.start()
+  const errors: { error: unknown; context: DispatchCallbackErrorContext }[] = []
+  const attempted: WorkerEvent[] = []
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  const federation = new FederationManager({
+    onDispatchCallbackError: (error, context) => errors.push({ error, context })
+  })
+  t.after(async () => {
+    process.off('unhandledRejection', onUnhandled)
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const { handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run', taskId: 'task', dispatchId: 'dispatch', executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {}, upstreamArtifacts: []
+  }, (event) => {
+    attempted.push(event)
+    throw new Error('observer')
+  })
+
+  const deadline = performance.now() + 1000
+  while (errors.length < 1) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for callback error')
+    await delay(5)
+  }
+  await delay(30)
+  assert.equal(attempted.length, 1)
+  const failure = attempted[0]!
+  assert.equal(failure.type, 'failed')
+  if (failure.type === 'failed') {
+    assert.equal(failure.code, 'PEER_STREAM_ERROR')
+    assert.equal(failure.retryable, false)
+    assert.match(failure.message, /outcome unknown/i)
+    assert.match(failure.message, /remote stream fault/)
+  }
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0]!.context.event, failure)
+  assert.deepEqual(unhandled, [])
   assert.equal(peer.client.isConnected, true)
   await handle.cancel()
 })
