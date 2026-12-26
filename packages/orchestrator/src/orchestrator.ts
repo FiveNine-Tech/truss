@@ -70,7 +70,7 @@ export class TrussOrchestrator {
       { type: 'run.created', runId: run.id, workspaceId: run.workspaceId },
       { runId: run.id, workspaceId: run.workspaceId }
     )
-    void this.scheduleRun(run.id)
+    this.scheduleRunInBackground(run.id)
     return this.store.getRun(run.id)
   }
 
@@ -200,7 +200,7 @@ export class TrussOrchestrator {
       }
     }
 
-    void this.scheduleRun(run.id)
+    this.scheduleRunInBackground(run.id)
     return resolved
   }
 
@@ -208,6 +208,12 @@ export class TrussOrchestrator {
     const handles = [...this.activeHandles.values()]
     this.activeHandles.clear()
     await Promise.allSettled(handles.map((h) => h.cancel('Runtime shutting down')))
+  }
+
+  private scheduleRunInBackground(runId: string): void {
+    void this.scheduleRun(runId).catch((error) => {
+      process.emitWarning(`Cannot schedule run ${runId}: ${error}`)
+    })
   }
 
   private async scheduleRun(runId: string): Promise<void> {
@@ -485,7 +491,7 @@ export class TrussOrchestrator {
     if (!isActiveDispatch(task, dispatchId)) return
     const status = retryable && task.attempts <= task.maxRetries ? 'ready' : 'failed'
     if (this.settle(workspaceId, { runId, taskId, dispatchId, status, error: errorMessage })) {
-      void this.scheduleRun(runId)
+      this.scheduleRunInBackground(runId)
     }
   }
 
