@@ -34,6 +34,11 @@ interface PendingStream {
   end: (error?: Error) => void
 }
 
+interface RpcBudget {
+  timeoutMs: number
+  deadline?: number
+}
+
 export class TrussRpcClient {
   private readonly options: TrussRpcClientOptions
   private ws: WebSocket | null = null
@@ -133,29 +138,48 @@ export class TrussRpcClient {
     this.failAllPending(new TrussRpcError('CANCELLED', 'Client connection closed'))
   }
 
+  private createBudget(options?: { timeoutMs?: number }): RpcBudget {
+    const timeoutMs = options?.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000
+    return { timeoutMs, deadline: timeoutMs > 0 ? performance.now() + timeoutMs : undefined }
+  }
+
+  private abortError(method: string): TrussRpcError {
+    return new TrussRpcError('CANCELLED', `RPC call ${method} aborted`)
+  }
+
+  private timeoutError(method: string, timeoutMs: number): TrussRpcError {
+    return new TrussRpcError('CANCELLED', `RPC call ${method} timed out after ${timeoutMs}ms`)
+  }
+
+  private assertActive(method: string, signal: AbortSignal | undefined, budget: RpcBudget): void {
+    if (signal?.aborted) throw this.abortError(method)
+    if (budget.deadline !== undefined && performance.now() >= budget.deadline) {
+      throw this.timeoutError(method, budget.timeoutMs)
+    }
+  }
+
   // Each caller can stop waiting without cancelling the shared handshake.
   private async waitForConnection(
     method: string,
     signal: AbortSignal | undefined,
-    timeoutMs: number
-  ): Promise<number> {
-    if (signal?.aborted) throw new TrussRpcError('CANCELLED', `RPC call ${method} aborted`)
-    const deadline = performance.now() + timeoutMs
-    const expired = () => new TrussRpcError('CANCELLED', `RPC call ${method} timed out after ${timeoutMs}ms`)
+    budget: RpcBudget
+  ): Promise<void> {
+    this.assertActive(method, signal, budget)
+    const { deadline } = budget
     let timer: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
     try {
       await new Promise<void>((resolve, reject) => {
-        onAbort = () => reject(new TrussRpcError('CANCELLED', `RPC call ${method} aborted`))
+        onAbort = () => reject(this.abortError(method))
         signal?.addEventListener('abort', onAbort, { once: true })
-        if (timeoutMs > 0) timer = setTimeout(() => reject(expired()), timeoutMs)
+        if (deadline !== undefined) {
+          const remaining = deadline - performance.now()
+          timer = setTimeout(() => reject(this.timeoutError(method, budget.timeoutMs)), Math.max(0, remaining))
+        }
         this.connect().then(resolve, reject)
       })
+      this.assertActive(method, signal, budget)
       if (!this.connected) throw new TrussRpcError('PEER_UNAVAILABLE', 'Connection closed')
-      if (timeoutMs <= 0) return timeoutMs
-      const remaining = deadline - performance.now()
-      if (remaining <= 0) throw expired()
-      return remaining
     } finally {
       if (timer) clearTimeout(timer)
       if (onAbort) signal?.removeEventListener('abort', onAbort)
@@ -167,69 +191,90 @@ export class TrussRpcClient {
     params?: RpcParamsInput<M>,
     options?: { signal?: AbortSignal; timeoutMs?: number }
   ): Promise<RpcResult<M>> {
+    const budget = this.createBudget(options)
     if (!this.connected) {
-      const timeoutMs = await this.waitForConnection(
-        method, options?.signal, options?.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000
-      )
-      return this.request(method, params, { ...options, timeoutMs })
+      await this.waitForConnection(method, options?.signal, budget)
     }
-    return this.request(method, params, options)
+    return this.request(method, params, options, budget)
   }
 
   private async request<M extends UnaryRpcMethodName>(
     method: M,
     params?: RpcParamsInput<M>,
-    options?: { signal?: AbortSignal; timeoutMs?: number }
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+    budget = this.createBudget(options)
   ): Promise<RpcResult<M>> {
+    const signal = options?.signal
     const id = randomUUID()
-    const timeoutMs = options?.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000
+    this.assertActive(method, signal, budget)
+    const payload = JSON.stringify({
+      kind: 'request',
+      id,
+      token: this.options.token,
+      method,
+      params: params ?? {}
+    })
+    // Synchronous serialization can outlast the deadline or trigger an abort.
+    this.assertActive(method, signal, budget)
 
     return await new Promise<RpcResult<M>>((resolve, reject) => {
-      const onAbort = (): void => {
-        const pending = this.pendingUnary.get(id)
-        if (pending?.timer) clearTimeout(pending.timer)
+      let settled = false
+      let sent = false
+      let timer: NodeJS.Timeout | undefined
+
+      const cleanup = (): void => {
+        if (timer) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        signal?.removeEventListener('abort', onAbort)
         this.pendingUnary.delete(id)
-        if (pending) this.sendWireFrame({ kind: 'cancel', id })
-        reject(new TrussRpcError('CANCELLED', `RPC call ${method} aborted`))
+      }
+      const finish = (error: Error | undefined, value?: unknown): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (error) reject(error)
+        else resolve(value as RpcResult<M>)
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        try {
+          if (sent) this.sendWireFrame({ kind: 'cancel', id })
+        } finally {
+          finish(this.abortError(method))
+        }
       }
 
-      if (options?.signal?.aborted) {
-        onAbort()
-        return
+      if (budget.deadline !== undefined) {
+        const remaining = budget.deadline - performance.now()
+        if (remaining <= 0) {
+          finish(this.timeoutError(method, budget.timeoutMs))
+          return
+        }
+        timer = setTimeout(() => {
+          try {
+            if (sent) this.sendWireFrame({ kind: 'cancel', id })
+          } finally {
+            finish(this.timeoutError(method, budget.timeoutMs))
+          }
+        }, remaining)
       }
-      options?.signal?.addEventListener('abort', onAbort, { once: true })
 
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              this.pendingUnary.delete(id)
-              options?.signal?.removeEventListener('abort', onAbort)
-              this.sendWireFrame({ kind: 'cancel', id })
-              reject(new TrussRpcError('CANCELLED', `RPC call ${method} timed out after ${timeoutMs}ms`))
-            }, timeoutMs)
-          : undefined
-
+      signal?.addEventListener('abort', onAbort, { once: true })
       this.pendingUnary.set(id, {
-        resolve: (value) => {
-          if (timer) clearTimeout(timer)
-          options?.signal?.removeEventListener('abort', onAbort)
-          resolve(value as RpcResult<M>)
-        },
-        reject: (err) => {
-          if (timer) clearTimeout(timer)
-          options?.signal?.removeEventListener('abort', onAbort)
-          reject(err)
-        },
+        resolve: (value) => finish(undefined, value),
+        reject: (error) => finish(error),
         timer
       })
 
-      this.sendWireFrame({
-        kind: 'request',
-        id,
-        token: this.options.token,
-        method,
-        params: params ?? {}
-      })
+      try {
+        this.assertActive(method, signal, budget)
+        this.transmitWireFrame(payload)
+        sent = true
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -241,19 +286,42 @@ export class TrussRpcClient {
     const client = this
     return {
       async *[Symbol.asyncIterator](): AsyncIterator<RpcStreamChunk<M>> {
-        if (!client.connected) {
+        const signal = options?.signal
+        const budget = client.createBudget(options)
+        const assertStreamActive = (): boolean => {
           try {
-            await client.waitForConnection(
-              method, options?.signal, options?.timeoutMs ?? client.options.defaultTimeoutMs ?? 30_000
-            )
+            client.assertActive(method, signal, budget)
+            return true
           } catch (error) {
-            if (options?.signal?.aborted) return
+            if (signal?.aborted) return false
             throw error
           }
         }
+
+        if (!client.connected) {
+          try {
+            await client.waitForConnection(method, signal, budget)
+          } catch (error) {
+            if (signal?.aborted) return
+            throw error
+          }
+        }
+        if (!assertStreamActive()) return
+
         const id = randomUUID()
+        const payload = JSON.stringify({
+          kind: 'request',
+          id,
+          token: client.options.token,
+          method,
+          params: params ?? {},
+          stream: true
+        })
+        if (!assertStreamActive()) return
+
         const queue: RpcStreamChunk<M>[] = []
         let finished = false
+        let sent = false
         let terminalError: Error | undefined
         let notify: (() => void) | null = null
 
@@ -269,16 +337,12 @@ export class TrussRpcClient {
           if (!finished) {
             finished = true
             client.pendingStreams.delete(id)
-            client.sendWireFrame({ kind: 'cancel', id })
+            if (sent) client.sendWireFrame({ kind: 'cancel', id })
             wake()
           }
         }
 
-        if (options?.signal?.aborted) {
-          return
-        }
-        options?.signal?.addEventListener('abort', onAbort, { once: true })
-
+        signal?.addEventListener('abort', onAbort, { once: true })
         client.pendingStreams.set(id, {
           push: (chunk) => {
             queue.push(chunk as RpcStreamChunk<M>)
@@ -288,21 +352,16 @@ export class TrussRpcClient {
             finished = true
             terminalError = error
             client.pendingStreams.delete(id)
-            options?.signal?.removeEventListener('abort', onAbort)
+            signal?.removeEventListener('abort', onAbort)
             wake()
           }
         })
 
-        client.sendWireFrame({
-          kind: 'request',
-          id,
-          token: client.options.token,
-          method,
-          params: params ?? {},
-          stream: true
-        })
-
         try {
+          if (!assertStreamActive()) return
+          client.transmitWireFrame(payload)
+          sent = true
+
           while (true) {
             if (queue.length > 0) {
               yield queue.shift()!
@@ -317,11 +376,11 @@ export class TrussRpcClient {
             })
           }
         } finally {
-          options?.signal?.removeEventListener('abort', onAbort)
+          signal?.removeEventListener('abort', onAbort)
           if (!finished) {
             finished = true
             client.pendingStreams.delete(id)
-            client.sendWireFrame({ kind: 'cancel', id })
+            if (sent) client.sendWireFrame({ kind: 'cancel', id })
           }
         }
       }
@@ -375,13 +434,16 @@ export class TrussRpcClient {
     })
   }
 
-  private sendWireFrame(frame: ClientWireFrame): void {
-    const payload = JSON.stringify(frame)
+  private transmitWireFrame(payload: string): void {
     if (this.ws && this.ws.readyState === this.ws.OPEN) {
       this.ws.send(payload)
     } else if (this.socket && !this.socket.destroyed && this.socket.writable) {
       this.socket.write(`${payload}\n`)
     }
+  }
+
+  private sendWireFrame(frame: ClientWireFrame): void {
+    this.transmitWireFrame(JSON.stringify(frame))
   }
 
   private handleRawMessage(raw: string): void {

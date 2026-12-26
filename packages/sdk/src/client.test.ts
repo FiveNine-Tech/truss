@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
+import { getEventListeners, once } from 'node:events'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { TrussRpcServer } from '@truss/transport'
@@ -177,4 +177,150 @@ test('an RPC deadline includes the shared handshake wait', { timeout: 5000 }, as
   await call
   assert.ok(performance.now() - callStarted < 400)
   assert.deepEqual(writes, ['budget'])
+})
+
+test('absolute deadlines stop expired callers after synchronous stalls', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  let probes = 0
+  const writes: string[] = []
+  let streams = 0
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => {
+        probes++
+        return {
+          nodeId: 'peer', name: 'peer', fingerprint: 'key', startedAt: '',
+          capabilities: [], executors: [], protocolVersion: 1
+        }
+      },
+      'workspace.delete': ({ workspaceId }) => {
+        writes.push(workspaceId)
+        return { deleted: true }
+      },
+      'events.subscribe': async () => { streams++ }
+    }
+  })
+  await server.start()
+  const client = new TrussClient({ endpoint: `ws://127.0.0.1:${server.wsPort}`, token })
+  t.after(async () => {
+    await client.close()
+    await server.stop()
+  })
+
+  const late = assert.rejects(
+    client.rpc.call('workspace.delete', { workspaceId: 'late' }, { timeoutMs: 90 }), /timed out/
+  )
+  const stream = assert.rejects(
+    client.events.subscribe({}, { timeoutMs: 90 })[Symbol.asyncIterator]().next(), /timed out/
+  )
+  await client.rpc.connect()
+  await Promise.resolve()
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 180)
+  await Promise.all([late, stream])
+  assert.deepEqual([probes, writes, streams], [1, [], 0])
+
+  await client.workspaces.delete('ok')
+  assert.deepEqual([writes, streams], [['ok'], 0])
+})
+
+test('synchronous serialization keeps absolute deadlines and abort cleanup', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  let probes = 0
+  let lists = 0
+  const writes: string[] = []
+  let streams = 0
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => {
+        probes++
+        return {
+          nodeId: 'peer', name: 'peer', fingerprint: 'key', startedAt: '',
+          capabilities: [], executors: [], protocolVersion: 1
+        }
+      },
+      'workspace.list': () => {
+        lists++
+        return { workspaces: [] }
+      },
+      'workspace.delete': async ({ workspaceId }, { signal }) => {
+        writes.push(workspaceId)
+        if (workspaceId === 'unbounded') {
+          await delay(80)
+        } else {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve()
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+        }
+        return { deleted: true }
+      },
+      'events.subscribe': async () => { streams++ }
+    }
+  })
+  await server.start()
+  const client = new TrussClient({ endpoint: `ws://127.0.0.1:${server.wsPort}`, token })
+  t.after(async () => {
+    await client.close()
+    await server.stop()
+  })
+  const state = client.rpc as unknown as {
+    pendingUnary: Map<string, unknown>
+    pendingStreams: Map<string, unknown>
+  }
+
+  const slowParams = {
+    toJSON() {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 180)
+      return {}
+    }
+  } as unknown as { domain?: string }
+  const slow = client.rpc.call('workspace.list', slowParams)
+  const late = assert.rejects(
+    client.rpc.call('workspace.delete', { workspaceId: 'late' }, { timeoutMs: 90 }), /timed out/
+  )
+  const stream = assert.rejects(
+    client.events.subscribe({}, { timeoutMs: 90 })[Symbol.asyncIterator]().next(), /timed out/
+  )
+  assert.deepEqual(await slow, { workspaces: [] })
+  await Promise.all([late, stream])
+  assert.deepEqual([probes, lists, writes, streams], [1, 1, [], 0])
+
+  const abortController = new AbortController()
+  const abortParams = {
+    toJSON() {
+      abortController.abort()
+      return {}
+    }
+  } as unknown as { domain?: string }
+  await assert.rejects(
+    client.rpc.call('workspace.list', abortParams, { signal: abortController.signal }), /aborted/
+  )
+  const streamAbort = new AbortController()
+  const streamAbortParams = {
+    toJSON() {
+      streamAbort.abort()
+      return {}
+    }
+  } as unknown as { runId?: string }
+  assert.equal(
+    (await client.events.subscribe(streamAbortParams, { signal: streamAbort.signal })[Symbol.asyncIterator]().next()).done,
+    true
+  )
+  assert.equal(getEventListeners(abortController.signal, 'abort').length, 0)
+  assert.equal(getEventListeners(streamAbort.signal, 'abort').length, 0)
+  assert.equal(state.pendingUnary.size, 0)
+  assert.equal(state.pendingStreams.size, 0)
+  assert.deepEqual([probes, lists, writes, streams], [1, 1, [], 0])
+
+  const unbounded = client.rpc.call('workspace.delete', { workspaceId: 'unbounded' }, { timeoutMs: 0 })
+  const bounded = assert.rejects(
+    client.rpc.call('workspace.delete', { workspaceId: 'bounded' }, { timeoutMs: 25 }), /timed out/
+  )
+  assert.deepEqual(await unbounded, { deleted: true })
+  await bounded
+  assert.deepEqual([writes, streams], [['unbounded', 'bounded'], 0])
 })
