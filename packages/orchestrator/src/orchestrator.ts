@@ -121,18 +121,7 @@ export class TrussOrchestrator {
     }
     await handle.sendInput(message)
     if (task.status === 'paused_question') {
-      this.store.updateTask(runId, taskId, { status: 'running' })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId,
-          taskId,
-          status: 'running',
-          nodeId: task.assignedNodeId,
-          dispatchId: task.currentDispatchId
-        },
-        { runId, workspaceId: run.workspaceId }
-      )
+      this.store.resumeAfterInput(run.workspaceId, runId, taskId, task.currentDispatchId)
     }
     return { delivered: true }
   }
