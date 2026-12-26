@@ -10,7 +10,7 @@ export class TrussClient {
   readonly rpc: TrussRpcClient
 
   constructor(options: TrussRpcClientOptions) {
-    this.rpc = new TrussRpcClient(options)
+    this.rpc = new TrussRpcClient(options, 'sdk')
   }
 
   async connect(): Promise<void> {
@@ -77,7 +77,7 @@ export class TrussClient {
   readonly events = {
     subscribe: (
       params?: RpcParamsInput<'events.subscribe'>,
-      options?: { signal?: AbortSignal }
+      options?: { signal?: AbortSignal; timeoutMs?: number }
     ): AsyncIterable<RuntimeEventEnvelope> =>
       this.rpc.subscribe('events.subscribe', params ?? {}, options)
   }
