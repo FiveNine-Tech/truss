@@ -32,10 +32,13 @@ export class FederationManager {
     token: string
     expectedFingerprint?: string
   }): Promise<PeerNode> {
-    const client = new TrussRpcClient({ endpoint: params.url, token: params.token })
+    for (const { record } of this.peers.values()) {
+      if (record.url === params.url) await this.disconnectPeer(record.nodeId)
+    }
+    const client = new TrussRpcClient({ endpoint: params.url, token: params.token }, 'peer')
     await client.connect()
 
-    const info = await client.call('node.info', {})
+    const info = client.nodeInfo!
     if (params.expectedFingerprint && info.fingerprint !== params.expectedFingerprint) {
       await client.close()
       throw new TrussRpcError(

@@ -10,7 +10,7 @@ export class TrussClient {
   readonly rpc: TrussRpcClient
 
   constructor(options: TrussRpcClientOptions) {
-    this.rpc = new TrussRpcClient(options)
+    this.rpc = new TrussRpcClient(options, 'sdk')
   }
 
   async connect(): Promise<void> {

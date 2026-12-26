@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { createConnection, type Socket } from 'node:net'
 import WebSocket from 'ws'
 import {
+  NodeInfoSchema,
+  RPC_PROTOCOL_VERSION,
   ServerWireFrameSchema,
+  type NodeInfo,
   type ClientWireFrame,
   type RpcParamsInput,
   type RpcResult,
@@ -39,9 +42,16 @@ export class TrussRpcClient {
   private readonly pendingStreams = new Map<string, PendingStream>()
   private readonly closeListeners = new Set<() => void>()
   private connected = false
+  private closing = false
+  private connecting?: Promise<void>
+  private info?: NodeInfo
 
-  constructor(options: TrussRpcClientOptions) {
+  constructor(options: TrussRpcClientOptions, private readonly mode?: 'sdk' | 'peer') {
     this.options = options
+  }
+
+  get nodeInfo(): NodeInfo | undefined {
+    return this.connected ? this.info : undefined
   }
 
   get isConnected(): boolean {
@@ -55,6 +65,18 @@ export class TrussRpcClient {
 
   async connect(): Promise<void> {
     if (this.connected) return
+    if (this.mode === 'peer' && this.info) {
+      // A dispatch handle belongs to one authenticated peer connection.
+      throw new TrussRpcError('PEER_UNAVAILABLE', 'Peer connection closed')
+    }
+    this.connecting ??= this.open().finally(() => {
+      this.connecting = undefined
+    })
+    return this.connecting
+  }
+
+  private async open(): Promise<void> {
+    this.closing = false
     const { endpoint } = this.options
     if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) {
       await this.connectWs(endpoint)
@@ -66,9 +88,33 @@ export class TrussRpcClient {
     } else {
       throw new TrussRpcError('INVALID_PARAMS', `Unsupported endpoint scheme: ${endpoint}`)
     }
+
+    try {
+      if (this.closing) throw new TrussRpcError('CANCELLED', 'Connection closed')
+      if (this.mode) {
+        const result = NodeInfoSchema.safeParse(await this.request('node.info', {}))
+        if (!result.success) {
+          throw new TrussRpcError('PEER_UNAVAILABLE', 'Invalid node.info RPC handshake')
+        }
+        const info = result.data
+        if (info.protocolVersion !== RPC_PROTOCOL_VERSION) {
+          throw new TrussRpcError(
+            'PEER_UNAVAILABLE',
+            `Incompatible RPC protocol version: expected ${RPC_PROTOCOL_VERSION}, got ${info.protocolVersion}`
+          )
+        }
+        this.info = info
+      }
+      if (!this.ws && !this.socket) throw new TrussRpcError('CANCELLED', 'Connection closed')
+      this.connected = true
+    } catch (error) {
+      await this.close()
+      throw error
+    }
   }
 
   async close(): Promise<void> {
+    this.closing = true
     this.connected = false
     if (this.ws) {
       const ws = this.ws
@@ -95,6 +141,14 @@ export class TrussRpcClient {
     if (!this.connected) {
       await this.connect()
     }
+    return this.request(method, params, options)
+  }
+
+  private async request<M extends UnaryRpcMethodName>(
+    method: M,
+    params?: RpcParamsInput<M>,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<RpcResult<M>> {
     const id = randomUUID()
     const timeoutMs = options?.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000
 
@@ -240,9 +294,9 @@ export class TrussRpcClient {
       ws.once('error', (err) => reject(err))
     })
     this.ws = ws
-    this.connected = true
     ws.on('message', (raw) => this.handleRawMessage(raw.toString('utf8')))
     ws.on('close', () => {
+      if (this.ws && this.ws !== ws) return
       this.connected = false
       this.ws = null
       this.failAllPending(new TrussRpcError('PEER_UNAVAILABLE', `Disconnected from ${url}`))
@@ -257,7 +311,6 @@ export class TrussRpcClient {
       socket.once('error', (err) => reject(err))
     })
     this.socket = socket
-    this.connected = true
     let buffer = ''
     socket.setEncoding('utf8')
     socket.on('data', (chunk: string) => {
@@ -273,6 +326,7 @@ export class TrussRpcClient {
       }
     })
     socket.on('close', () => {
+      if (this.socket && this.socket !== socket) return
       this.connected = false
       this.socket = null
       this.failAllPending(new TrussRpcError('PEER_UNAVAILABLE', `Disconnected from ${path}`))

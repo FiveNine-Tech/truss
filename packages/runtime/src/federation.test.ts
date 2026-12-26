@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import test, { type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { TrussRpcClient, TrussRpcError } from '@truss/transport'
+import { TrussRpcClient, TrussRpcError, TrussRpcServer } from '@truss/transport'
 import { createMockWorkersPlugin, TrussRuntime } from './index.js'
 
 function schedulerFixture(t: TestContext) {
@@ -289,4 +289,38 @@ test('executes federated DAG over Unix socket + WebSocket with retries, HITL que
     await localNode.close()
     await remoteNode.close()
   }
+})
+
+test('an incompatible replacement leaves no routable peer', async (t) => {
+  const runtime = new TrussRuntime({ name: 'local' })
+  const token = 'test'
+  let protocolVersion = 1
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        ...runtime.getNodeInfo(), nodeId: 'remote', executors: ['test'], protocolVersion
+      })
+    }
+  })
+  await server.start()
+  t.after(async () => {
+    await runtime.close()
+    await server.stop()
+  })
+  const options = { url: `ws://127.0.0.1:${server.wsPort}`, token }
+  await runtime.federation.connectPeer(options)
+  const peer = runtime.federation.resolvePeer('test')
+  assert.ok(peer)
+  protocolVersion = 2
+  await assert.rejects(runtime.federation.connectPeer(options), /RPC protocol version.*1.*2/i)
+  assert.equal(runtime.federation.resolvePeer('test'), null)
+  assert.equal(peer.client.isConnected, false)
+  protocolVersion = 1
+  await assert.rejects(peer.client.call('node.info'), /Peer connection closed/)
+  await runtime.federation.connectPeer(options)
+  protocolVersion = NaN
+  await assert.rejects(runtime.federation.connectPeer(options), /invalid node.info/i)
+  assert.equal(runtime.federation.resolvePeer('test'), null)
 })

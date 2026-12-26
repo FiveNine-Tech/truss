@@ -37,7 +37,7 @@ Upper-layer industry apps interact with Truss through three explicit contracts:
 
 All RPC calls are validated against `@truss/protocol` Zod schemas and return typed envelopes (`{ ok: true, result }` or `{ ok: false, error }`):
 
-- `node.info` — Node identity (`nodeId`, Ed25519 `fingerprint`, `name`, `capabilities`, registered `executors`).
+- `node.info` — Node identity (`nodeId`, Ed25519 `fingerprint`, `name`, `capabilities`, registered `executors`). SDK and peer connections check `protocolVersion` before sending other requests. Application versions may differ.
 - `node.peers.connect` / `node.peers.disconnect` / `node.peers.list` — Manage remote `trussd` peer connections.
 - `workspace.create` / `workspace.get` / `workspace.list` / `workspace.delete` — Manage domain project containers.
 - `run.create` / `run.get` / `run.list` / `run.cancel` — Submit and control DAG runs.
