@@ -42,12 +42,14 @@ interface RpcBudget {
 export class TrussRpcClient {
   private readonly options: TrussRpcClientOptions
   private ws: WebSocket | null = null
+  private pendingWs: WebSocket | null = null
   private socket: Socket | null = null
   private readonly pendingUnary = new Map<string, PendingUnary>()
   private readonly pendingStreams = new Map<string, PendingStream>()
   private readonly closeListeners = new Set<() => void>()
   private connected = false
   private closing = false
+  private closingResources?: Promise<void>
   private connecting?: Promise<void>
   private info?: NodeInfo
 
@@ -74,10 +76,13 @@ export class TrussRpcClient {
       // A dispatch handle belongs to one authenticated peer connection.
       throw new TrussRpcError('PEER_UNAVAILABLE', 'Peer connection closed')
     }
-    this.connecting ??= this.open().finally(() => {
-      this.connecting = undefined
+    if (this.connecting) return this.connecting
+    let attempt!: Promise<void>
+    attempt = this.open().finally(() => {
+      if (this.connecting === attempt) this.connecting = undefined
     })
-    return this.connecting
+    this.connecting = attempt
+    return attempt
   }
 
   private async open(): Promise<void> {
@@ -113,14 +118,33 @@ export class TrussRpcClient {
       if (!this.ws && !this.socket) throw new TrussRpcError('CANCELLED', 'Connection closed')
       this.connected = true
     } catch (error) {
-      await this.close()
+      await this.closeResources()
       throw error
     }
   }
 
   async close(): Promise<void> {
+    const pending = this.connecting?.catch(() => {})
+    await this.closeResources()
+    await pending
+  }
+
+  private closeResources(): Promise<void> {
+    if (this.closingResources) return this.closingResources
+    let closing!: Promise<void>
+    closing = this.doCloseResources().finally(() => {
+      if (this.closingResources === closing) this.closingResources = undefined
+    })
+    this.closingResources = closing
+    return closing
+  }
+
+  private async doCloseResources(): Promise<void> {
     this.closing = true
     this.connected = false
+    const pendingWs = this.pendingWs
+    this.pendingWs = null
+    const pendingClosed = pendingWs ? this.abortPendingWs(pendingWs) : undefined
     if (this.ws) {
       const ws = this.ws
       this.ws = null
@@ -136,6 +160,7 @@ export class TrussRpcClient {
       socket.destroy()
     }
     this.failAllPending(new TrussRpcError('CANCELLED', 'Client connection closed'))
+    if (pendingClosed) await pendingClosed
   }
 
   private createBudget(options?: { timeoutMs?: number }): RpcBudget {
@@ -389,10 +414,56 @@ export class TrussRpcClient {
 
   private async connectWs(url: string): Promise<void> {
     const ws = new WebSocket(url)
+    // Late transport errors after an aborted upgrade must not go unhandled.
+    ws.on('error', () => {})
+    this.pendingWs = ws
     await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve())
-      ws.once('error', (err) => reject(err))
+      let settled = false
+      const cleanup = (): void => {
+        ws.off('open', onOpen)
+        ws.off('error', onError)
+        ws.off('close', onClose)
+      }
+      const finish = (error?: Error): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (error) reject(error)
+        else resolve()
+      }
+      const onOpen = (): void => {
+        if (settled) return
+        if (this.pendingWs !== ws || this.closing) {
+          finish(new TrussRpcError('CANCELLED', 'Connection closed'))
+          ws.terminate()
+          return
+        }
+        finish()
+      }
+      const onError = (err: Error): void => {
+        const abandoned = this.pendingWs !== ws || this.closing
+        if (this.pendingWs === ws) this.pendingWs = null
+        finish(abandoned ? new TrussRpcError('CANCELLED', 'Connection closed') : err)
+      }
+      const onClose = (): void => {
+        const abandoned = this.pendingWs !== ws || this.closing
+        if (this.pendingWs === ws) this.pendingWs = null
+        finish(
+          abandoned
+            ? new TrussRpcError('CANCELLED', 'Connection closed')
+            : new TrussRpcError('PEER_UNAVAILABLE', `Disconnected from ${url}`)
+        )
+      }
+      ws.once('open', onOpen)
+      ws.once('error', onError)
+      ws.once('close', onClose)
     })
+    if (this.pendingWs !== ws || this.closing) {
+      if (this.pendingWs === ws) this.pendingWs = null
+      ws.terminate()
+      throw new TrussRpcError('CANCELLED', 'Connection closed')
+    }
+    this.pendingWs = null
     this.ws = ws
     ws.on('message', (raw) => this.handleRawMessage(raw.toString('utf8')))
     ws.on('close', () => {
@@ -401,6 +472,14 @@ export class TrussRpcClient {
       this.ws = null
       this.failAllPending(new TrussRpcError('PEER_UNAVAILABLE', `Disconnected from ${url}`))
       for (const listener of this.closeListeners) listener()
+    })
+  }
+
+  private async abortPendingWs(ws: WebSocket): Promise<void> {
+    if (ws.readyState === ws.CLOSED) return
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve())
+      ws.terminate()
     })
   }
 
