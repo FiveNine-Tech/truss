@@ -151,6 +151,16 @@ export const RPC_METHODS = {
     }),
     result: RunRecordSchema
   },
+  'run.submit': {
+    params: z.object({
+      submissionKey: z.string().min(1),
+      workspaceId: z.string().min(1),
+      title: z.string().optional(),
+      metadata: z.record(z.unknown()).default({}),
+      tasks: z.array(TaskSpecSchema).min(1)
+    }),
+    result: RunRecordSchema
+  },
   'run.get': {
     params: z.object({ runId: z.string().min(1) }),
     result: RunRecordSchema

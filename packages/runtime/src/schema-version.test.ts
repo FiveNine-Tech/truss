@@ -29,14 +29,15 @@ test('empty and in-memory stores accept events', t => {
       store.close()
     }
   }
-  assert.equal(version(), 1)
+  assert.equal(version(), 2)
 })
 
 test('two opens preserve the unversioned 0.1.0 records and event cursor', t => {
   const { path, db, version } = database(t)
   db.exec(readFileSync(new URL('../fixtures/0.1.0.sql', import.meta.url), 'utf8'))
-  const snapshot = () => db.prepare('SELECT name FROM sqlite_schema WHERE type = ? ORDER BY name')
-    .all('table').map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()])
+  const snapshot = () => db.prepare(
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'run_submissions' ORDER BY name"
+  ).all().map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()])
   const before = snapshot()
   assert.equal(version(), 0)
   for (let i = 0; i < 2; i++) {
@@ -50,7 +51,8 @@ test('two opens preserve the unversioned 0.1.0 records and event cursor', t => {
       assert.equal(store.listEvents({ afterSeq: 41 })[0]?.seq, 42)
       assert.deepEqual(store.listEvents({ afterSeq: 42 }), [])
       assert.deepEqual(snapshot(), before)
-      assert.equal(version(), 1)
+      assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'run_submissions'").get())
+      assert.equal(version(), 2)
     } finally {
       store.close()
     }
@@ -65,20 +67,20 @@ test('a late DDL failure rolls back the schema and version before retry', t => {
   assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name), ['sentinel'])
   db.exec('DROP INDEX events')
   new TrussStore(path).close()
-  assert.equal(version(), 1)
+  assert.equal(version(), 2)
 })
 
 test('a newer schema is refused before WAL and releases directory ownership', async t => {
   const { dataDir, db, version } = database(t)
   db.exec('PRAGMA user_version = 99')
   const open = () => new TrussRuntime({ dataDir, name: 'local' })
-  assert.throws(open, /schema version 99.*newer.*1/i)
+  assert.throws(open, /schema version 99.*newer.*2/i)
   assert.equal(version(), 99)
   assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'delete')
   assert.equal(db.prepare('SELECT name FROM sqlite_schema').get(), undefined)
   db.exec('PRAGMA user_version = 0')
   await open().close()
-  assert.equal(version(), 1)
+  assert.equal(version(), 2)
 })
 
 test('failure after writing the version rolls back both changes and closes the store', t => {
@@ -117,7 +119,7 @@ test('a second direct opener can finish a WAL migration after the first version 
   new TrussStore(path).close()
   hook.mock.restore()
   assert.ok(opened)
-  assert.equal(version(), 1)
+  assert.equal(version(), 2)
   db.exec('BEGIN IMMEDIATE')
   try {
     const current = new TrussStore(path)

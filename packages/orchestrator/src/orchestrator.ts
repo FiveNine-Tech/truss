@@ -79,6 +79,20 @@ export class TrussOrchestrator {
     return this.store.getRun(run.id)
   }
 
+  submitRun(input: RpcParamsOutput<'run.submit'>, callerScope: string): RunRecord {
+    const { runId, created } = this.store.submitRun({
+      callerScope,
+      submissionKey: input.submissionKey,
+      workspaceId: input.workspaceId,
+      title: input.title,
+      metadata: input.metadata,
+      tasks: input.tasks,
+      validate: () => validateTaskDag(input.tasks)
+    })
+    if (created) this.scheduleRunInBackground(runId)
+    return this.store.getRun(runId)
+  }
+
   async cancelRun(runId: string, reason = 'Cancelled by operator'): Promise<RunRecord> {
     const handles: WorkerHandle[] = []
     try {
