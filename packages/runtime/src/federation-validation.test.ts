@@ -64,6 +64,9 @@ test('peer dispatch stops on malformed stream chunks and keeps the peer usable',
   assert.equal(failure.type, 'failed')
   if (failure.type === 'failed') {
     assert.equal(failure.code, 'PEER_STREAM_ERROR')
+    assert.equal(failure.retryable, false)
+    assert.match(failure.message, /outcome unknown/i)
+    assert.match(failure.message, /verify external effects before resubmitting/i)
     assert.match(failure.message, /invalid federation\.dispatch/i)
     assert.doesNotMatch(failure.message, /raw-chunk-secret/)
   }
@@ -86,6 +89,111 @@ test('peer dispatch stops on malformed stream chunks and keeps the peer usable',
   )
   await handle.cancel()
   assert.equal(peer.client.isConnected, true)
+})
+
+test('peer dispatch reports unknown outcome when stream closes without a terminal event', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async (_params, emit) => {
+        emit({ type: 'progress', percent: 50, detail: 'before close', ts: 1 })
+      },
+      'federation.cancel': () => ({ cancelled: true })
+    }
+  })
+  await server.start()
+  const federation = new FederationManager()
+  t.after(async () => {
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const events: WorkerEvent[] = []
+  const { handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run', taskId: 'task', dispatchId: 'dispatch', executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {}, upstreamArtifacts: []
+  }, (event) => events.push(event))
+
+  const deadline = performance.now() + 1000
+  while (!events.some((event) => event.type === 'failed')) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for unknown-outcome failure')
+    await delay(5)
+  }
+  assert.deepEqual(events.map((event) => event.type), ['progress', 'failed'])
+  const failure = events[1]!
+  assert.equal(failure.type, 'failed')
+  if (failure.type === 'failed') {
+    assert.equal(failure.code, 'PEER_STREAM_ERROR')
+    assert.equal(failure.retryable, false)
+    assert.match(failure.message, /outcome unknown/i)
+    assert.match(failure.message, /verify external effects before resubmitting/i)
+    assert.match(failure.message, /without a terminal event/i)
+  }
+  assert.equal(peer.client.isConnected, true)
+  await handle.cancel()
+})
+
+test('a terminal peer event suppresses a later stream failure', { timeout: 5000 }, async (t) => {
+  const token = 'test'
+  let handlerDone = false
+  const server = new TrussRpcServer({
+    token,
+    ws: { port: 0 },
+    handlers: {
+      'node.info': () => ({
+        nodeId: 'remote', name: 'remote', fingerprint: 'fp', protocolVersion: 1,
+        capabilities: [], executors: ['test'], startedAt: ''
+      }),
+      'federation.dispatch': async (_params, emit) => {
+        emit({ type: 'completed', summary: 'done', ts: 1 })
+        handlerDone = true
+        throw new Error('late stream fault')
+      },
+      'federation.cancel': () => ({ cancelled: true })
+    }
+  })
+  await server.start()
+  const federation = new FederationManager()
+  t.after(async () => {
+    await federation.closeAll()
+    await server.stop()
+  })
+
+  await federation.connectPeer({ url: `ws://127.0.0.1:${server.wsPort}`, token })
+  const peer = federation.resolvePeer('test')
+  assert.ok(peer)
+  const events: WorkerEvent[] = []
+  const { handle } = await federation.dispatchOnPeer(peer, {
+    runId: 'run', taskId: 'task', dispatchId: 'dispatch', executorKind: 'test',
+    workspace: {
+      id: 'ws', name: 'ws', domain: 'test', nodeId: 'local',
+      rootPath: '/tmp/truss-validation', metadata: {}, createdAt: '', updatedAt: ''
+    },
+    input: {}, upstreamArtifacts: []
+  }, (event) => events.push(event))
+
+  const deadline = performance.now() + 1000
+  while (!handlerDone || events.length < 1) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for terminal peer event')
+    await delay(5)
+  }
+  await delay(50)
+  assert.deepEqual(events.map((event) => event.type), ['completed'])
+  assert.equal(peer.client.isConnected, true)
+  await handle.cancel()
 })
 
 test('hub maps malformed peer handshakes to legacy peer errors without registering', { timeout: 5000 }, async (t) => {

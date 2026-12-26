@@ -178,25 +178,32 @@ export class FederationManager {
       { signal: controller.signal }
     )
 
+    let receivedTerminal = false
+    const failUnknown = (detail: string): void => {
+      // Without a terminal event, remote work may already have executed.
+      if (controller.signal.aborted || receivedTerminal) return
+      onEvent(
+        {
+          type: 'failed',
+          code: 'PEER_STREAM_ERROR',
+          message: `Remote outcome unknown; verify external effects before resubmitting: ${detail}`,
+          retryable: false,
+          ts: Date.now()
+        },
+        peer.record.nodeId
+      )
+    }
     void (async () => {
       try {
         for await (const workerEvent of stream) {
+          if (workerEvent.type === 'completed' || workerEvent.type === 'failed') {
+            receivedTerminal = true
+          }
           onEvent(workerEvent, peer.record.nodeId)
         }
+        failUnknown('dispatch stream ended without a terminal event')
       } catch (error) {
-        if (!controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : String(error)
-          onEvent(
-            {
-              type: 'failed',
-              code: 'PEER_STREAM_ERROR',
-              message,
-              retryable: true,
-              ts: Date.now()
-            },
-            peer.record.nodeId
-          )
-        }
+        failUnknown(error instanceof Error ? error.message : String(error))
       }
     })()
 
