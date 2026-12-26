@@ -83,3 +83,9 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
 - Retrying `gate.resolve` with the same gate ID, decision, feedback and actor returns the stored answer without new events or dispatches. The actor defaults to `operator`. Omitted feedback differs from an empty string. A conflicting answer or a stale open gate returns `CONFLICT`.
 - Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`.
+
+### Restart recovery
+
+After locking the data directory and migrating SQLite, the runtime fails interrupted workers, unanswered worker questions and stranded runnable tasks in one transaction. It cancels blocked descendants and closes terminal runs. Current decision gates remain actionable, including their pending downstream work. Artifacts and prior dispatch outcomes remain available.
+
+Startup never retries work. A remote worker may still be running or may have finished without reporting back. Check external effects before resubmitting.
