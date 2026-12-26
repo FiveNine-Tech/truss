@@ -12,6 +12,7 @@ import {
   RuntimeEventEnvelopeSchema,
   TaskRecordSchema,
   TaskSpecSchema,
+  TaskTargetSchema,
   WorkerEventSchema,
   WorkspaceSchema
 } from './primitives.js'
@@ -256,6 +257,7 @@ export const RPC_METHODS = {
       executorKind: z.string().min(1),
       workspace: WorkspaceSchema,
       input: z.record(z.unknown()),
+      requiredCapabilities: TaskTargetSchema.shape.requiredCapabilities,
       upstreamArtifacts: z.array(ArtifactSchema)
     }),
     chunk: WorkerEventSchema

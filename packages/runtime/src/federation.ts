@@ -89,6 +89,7 @@ export class FederationManager {
   resolvePeer(executorKind: string, target?: TaskTarget): ConnectedPeer | null {
     const connected = [...this.peers.values()].filter((p) => p.record.status === 'connected')
 
+    const requiredCaps = target?.requiredCapabilities ?? []
     if (target?.node) {
       const exact = connected.find(
         (p) => p.record.nodeId === target.node || p.record.name === target.node
@@ -102,10 +103,16 @@ export class FederationManager {
           `Peer "${exact.record.name}" does not support executor "${executorKind}"`
         )
       }
+      const missing = requiredCaps.filter((cap) => !exact.record.capabilities.includes(cap))
+      if (missing.length) {
+        throw new TrussRpcError(
+          'PEER_UNAVAILABLE',
+          `Peer "${exact.record.name}" lacks capabilities [${missing.join(', ')}]`
+        )
+      }
       return exact
     }
 
-    const requiredCaps = target?.requiredCapabilities ?? []
     const match = connected.find(
       (p) =>
         p.record.executors.includes(executorKind) &&
@@ -129,6 +136,7 @@ export class FederationManager {
         executorKind: params.executorKind,
         workspace: params.workspace,
         input: params.input,
+        requiredCapabilities: params.target?.requiredCapabilities,
         upstreamArtifacts: [...params.upstreamArtifacts]
       },
       { signal: controller.signal }
