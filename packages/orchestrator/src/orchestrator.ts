@@ -13,6 +13,7 @@ import type {
   Workspace
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
+import { cancelBlockedTasks, terminalStatus } from './run-state.js'
 import { validateTaskDag } from './dag.js'
 import type { DispatchSettlement, TrussStore } from './store.js'
 
@@ -134,34 +135,6 @@ export class TrussOrchestrator {
     await Promise.allSettled(handles.map(({ handle }) => handle.cancel('Runtime shutting down')))
   }
 
-  private cancelBlockedTasks(run: RunRecord, byId: Map<string, TaskRecord>): void {
-    const queue = run.tasks.filter((task) => task.status === 'failed' || task.status === 'cancelled')
-    if (!queue.length) return
-
-    const dependents = new Map<string, string[]>()
-    for (const task of run.tasks) {
-      if (task.status !== 'pending') continue
-      for (const dep of task.dependsOn) {
-        const list = dependents.get(dep) ?? []
-        list.push(task.taskId)
-        dependents.set(dep, list)
-      }
-    }
-
-    const error = 'Skipped because an upstream dependency failed or was cancelled'
-    const runId = run.id
-    // Iterate appended tasks too, so each cancellation reaches its dependents in this pass.
-    for (const upstream of queue) {
-      for (const taskId of dependents.get(upstream.taskId) ?? []) {
-        if (byId.get(taskId)?.status !== 'pending') continue
-        const updated = this.store.transitionPendingTask(runId, taskId, 'cancelled', error)
-        if (!updated) continue
-        byId.set(taskId, updated)
-        queue.push(updated)
-      }
-    }
-  }
-
   private scheduleRunInBackground(runId: string): void {
     void this.scheduleRun(runId).catch((error) => {
       process.emitWarning(`Cannot schedule run ${runId}: ${error}`)
@@ -175,7 +148,9 @@ export class TrussOrchestrator {
     const byId = new Map(run.tasks.map((t) => [t.taskId, t]))
 
     // 1. Cancel blocked tasks and promote those whose dependencies all succeeded.
-    this.cancelBlockedTasks(run, byId)
+    cancelBlockedTasks(byId, (taskId, error) =>
+      this.store.transitionPendingTask(runId, taskId, 'cancelled', error)
+    )
     for (const task of byId.values()) {
       if (task.status !== 'pending') continue
       if (!task.dependsOn.every((dep) => byId.get(dep)?.status === 'succeeded')) continue
@@ -429,14 +404,8 @@ export class TrussOrchestrator {
     const run = this.store.getRun(runId)
     if (run.status !== 'running') return
 
-    const activeStatuses = new Set(['pending', 'ready', 'awaiting_gate', 'running', 'paused_question', 'review_gate'])
-    const stillActive = run.tasks.some((t) => activeStatuses.has(t.status))
-    if (stillActive) return
-
-    const anyFailed = run.tasks.some((t) => t.status === 'failed')
-    const allSucceeded = run.tasks.every((t) => t.status === 'succeeded')
-    const nextStatus = allSucceeded ? 'succeeded' : anyFailed ? 'failed' : 'cancelled'
-
+    const nextStatus = terminalStatus(run.tasks)
+    if (!nextStatus) return
     this.finishRun(run, nextStatus)
   }
 

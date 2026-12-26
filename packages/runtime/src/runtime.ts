@@ -60,6 +60,7 @@ export class TrussRuntime {
       this.identity = loadOrCreateNodeIdentity(dataDir)
       store = new TrussStore(dataDir ? join(dataDir, 'truss.sqlite') : ':memory:')
       this.store = store
+      if (dataDir) store.recoverInterruptedRuns()
 
       this.federation = new FederationManager({
         onPeerConnected: (peer) => {
@@ -225,6 +226,14 @@ export class TrussRuntime {
           )
         }
 
+        const missing = this.missingCapabilities(params.requiredCapabilities, executor)
+        if (missing.length) {
+          throw new TrussRpcError(
+            'PEER_UNAVAILABLE',
+            `Node "${this.name}" lacks capabilities [${missing.join(', ')}]`
+          )
+        }
+
         await new Promise<void>((resolve, reject) => {
           let settled = false
           const finish = (err?: Error): void => {
@@ -342,6 +351,11 @@ export class TrussRuntime {
     this.releaseOwnership?.()
   }
 
+  private missingCapabilities(required: readonly string[] = [], executor?: WorkerExecutor): string[] {
+    const capabilities = new Set([...required, ...(executor?.requiredCapabilities ?? [])])
+    return [...capabilities].filter((cap) => !this.capabilities.includes(cap))
+  }
+
   private async dispatchTask(
     params: DispatchStartParams,
     onEvent: (event: WorkerEvent, nodeId: string) => void,
@@ -375,13 +389,10 @@ export class TrussRuntime {
 
     // 2. Check if local node satisfies executor + required capabilities.
     const localExecutor = this.executors.get(params.executorKind)
-    const requiredCaps = [
-      ...(params.target?.requiredCapabilities ?? []),
-      ...(localExecutor?.requiredCapabilities ?? [])
-    ]
-    const localMatchesCaps = requiredCaps.every((cap) => this.capabilities.includes(cap))
+    const required = params.target?.requiredCapabilities ?? []
+    const missing = this.missingCapabilities(required, localExecutor)
 
-    if (localExecutor && localMatchesCaps) {
+    if (localExecutor && !missing.length) {
       onAssigned?.(this.identity.nodeId)
       const controller = new AbortController()
       const handle = await localExecutor.start({
@@ -419,7 +430,9 @@ export class TrussRuntime {
 
     throw new TrussRpcError(
       'PEER_UNAVAILABLE',
-      `No local or peer node can run executor "${params.executorKind}" with capabilities [${requiredCaps.join(', ')}]`
+      localExecutor
+        ? `Node "${this.name}" lacks capabilities [${missing.join(', ')}]`
+        : `No matching node for executor "${params.executorKind}" with capabilities [${required.join(', ')}]`
     )
   }
 }
