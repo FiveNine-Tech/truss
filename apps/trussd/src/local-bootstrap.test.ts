@@ -452,3 +452,140 @@ test('trussd completes short writes or fails without harming prior handoff', { t
   assert.notEqual(readFileSync(recoveredReady.tokenFile!, 'utf8'), initialToken)
   await stopDaemon(recovered)
 })
+
+function metadataFailurePreload(root: string, mode: 'double' | 'incomplete'): string {
+  const path = join(root, `metadata-failure-${mode}.mjs`)
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalRename = fs.renameSync
+const originalOpen = fs.openSync
+let failedRenames = 0
+fs.renameSync = function (oldPath, newPath, ...args) {
+  const base = typeof newPath === 'string' ? newPath.slice(newPath.lastIndexOf('/') + 1) : ''
+  if (base === '.token-managed') {
+    if (${JSON.stringify(mode)} === 'incomplete' || failedRenames < 2) {
+      failedRenames += 1
+      const error = new Error('simulated metadata rename failure')
+      error.code = 'EIO'
+      throw error
+    }
+  }
+  return originalRename.call(this, oldPath, newPath, ...args)
+}
+if (${JSON.stringify(mode)} === 'incomplete') {
+  fs.openSync = function (path, ...args) {
+    const base = typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : ''
+    if (base === '.token-managed') {
+      const error = new Error('simulated metadata open failure')
+      error.code = 'EIO'
+      throw error
+    }
+    return originalOpen.call(this, path, ...args)
+  }
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+test('trussd recovers a managed handoff after metadata publication and restoration EIO', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-recovery-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'data')
+  const initial = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const initialReady = await initial.ready
+  assert.ok(initialReady?.tokenFile)
+  const previousToken = readFileSync(initialReady.tokenFile!, 'utf8')
+  await stopDaemon(initial)
+
+  const preload = metadataFailurePreload(root, 'double')
+  const failed = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'], {
+    NODE_OPTIONS: `--import=${preload}`
+  })
+  assert.equal(await failed.ready, undefined, 'Metadata EIO must prevent readiness')
+  assert.equal((await failed.exited)[0], 1)
+  assert.equal(failed.stdout().trim(), '')
+  assert.equal(
+    failed.stdout().includes(previousToken) || failed.stderr().includes(previousToken),
+    false,
+    'Failed rotation output must not include the previous token'
+  )
+  assert.equal(readFileSync(initialReady.tokenFile!, 'utf8'), previousToken, 'Previous handoff must remain paired')
+  assertNoTempFiles(dataDir)
+
+  const recovered = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const recoveredReady = await recovered.ready
+  assert.ok(recoveredReady?.tokenFile, 'Fault-cleared generated startup must succeed')
+  const nextToken = readFileSync(recoveredReady.tokenFile!, 'utf8')
+  assert.notEqual(nextToken, previousToken)
+  const staleCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', recoveredReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: previousToken }),
+    encoding: 'utf8'
+  })
+  assert.notEqual(staleCli.status, 0)
+  const currentCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', recoveredReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: nextToken }),
+    encoding: 'utf8'
+  })
+  assert.equal(currentCli.status, 0, 'Recovered generated token must authenticate')
+  await stopDaemon(recovered)
+
+  const again = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const againReady = await again.ready
+  assert.ok(againReady?.tokenFile, 'Repeated restart must succeed')
+  const finalToken = readFileSync(againReady.tokenFile!, 'utf8')
+  assert.notEqual(finalToken, nextToken)
+  const finalCli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', againReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: finalToken }),
+    encoding: 'utf8'
+  })
+  assert.equal(finalCli.status, 0, 'Repeated restart token must authenticate')
+  await stopDaemon(again)
+  assertNoTempFiles(dataDir)
+})
+
+test('trussd reports incomplete restoration without publishing the old token alone', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'truss-incomplete-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'data')
+  const initial = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const initialReady = await initial.ready
+  assert.ok(initialReady?.tokenFile)
+  const previousToken = readFileSync(initialReady.tokenFile!, 'utf8')
+  await stopDaemon(initial)
+
+  const preload = metadataFailurePreload(root, 'incomplete')
+  const failed = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'], {
+    NODE_OPTIONS: `--import=${preload}`
+  })
+  assert.equal(await failed.ready, undefined, 'Incomplete restoration must prevent readiness')
+  assert.equal((await failed.exited)[0], 1)
+  assert.equal(failed.stdout().trim(), '')
+  assert.equal(
+    /restoration incomplete/i.test(failed.stderr()),
+    true,
+    'Incomplete restoration must emit an explicit diagnostic'
+  )
+  assert.equal(
+    failed.stdout().includes(previousToken) || failed.stderr().includes(previousToken),
+    false,
+    'Failure diagnostic must not include credentials'
+  )
+  assert.equal(existsSync(join(dataDir, 'token')), false, 'Old token must not be published alone')
+  assert.equal(existsSync(join(dataDir, '.token-managed')), false, 'Metadata must not be left orphaned')
+
+  const recovered = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const recoveredReady = await recovered.ready
+  assert.ok(recoveredReady?.tokenFile, 'Fault-cleared startup must recover without manual deletion')
+  const recoveredToken = readFileSync(recoveredReady.tokenFile!, 'utf8')
+  const cli = spawnSync(process.execPath, [cliEntry, 'node', 'info', '--url', recoveredReady.wsUrl], {
+    env: daemonEnv({ TRUSS_TOKEN: recoveredToken }),
+    encoding: 'utf8'
+  })
+  assert.equal(cli.status, 0, 'Recovered token must authenticate')
+  await stopDaemon(recovered)
+  const again = spawnDaemon(t, ['--data-dir', dataDir, '--port', '0'])
+  const againReady = await again.ready
+  assert.ok(againReady?.tokenFile, 'Repeated restart after incomplete restoration must succeed')
+  await stopDaemon(again)
+})

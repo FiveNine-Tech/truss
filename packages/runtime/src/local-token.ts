@@ -96,20 +96,13 @@ function unusedTempPath(directory: string, label: string): string {
   throw new Error('Unable to allocate a temporary local token path')
 }
 
-function writeExclusiveTemp(directory: string, label: string, content: string): string {
-  let path = ''
-  let fd: number | undefined
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    const candidate = unusedTempPath(directory, label)
-    try {
-      fd = openSync(candidate, 'wx', 0o600)
-      path = candidate
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    }
-  }
-  if (fd === undefined) throw new Error('Unable to create a temporary local token file')
+function errorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? code : 'ERROR'
+}
+
+function writeExclusiveFile(path: string, content: string): void {
+  const fd = openSync(path, 'wx', 0o600)
   let closed = false
   try {
     if (process.platform !== 'win32') fchmodSync(fd, 0o600)
@@ -154,7 +147,40 @@ function writeExclusiveTemp(directory: string, label: string, content: string): 
     }
     throw error
   }
-  return path
+}
+
+function writeExclusiveTemp(directory: string, label: string, content: string): string {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const candidate = unusedTempPath(directory, label)
+    try {
+      writeExclusiveFile(candidate, content)
+      return candidate
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+  throw new Error('Unable to create a temporary local token file')
+}
+
+function restoreBackup(backupPath: string, targetPath: string): { ok: true } | { ok: false; code: string } {
+  try {
+    renameSync(backupPath, targetPath)
+    return { ok: true }
+  } catch (renameError) {
+    try {
+      assertSafeFile(lstatSync(backupPath), 'recovery backup')
+      const content = readFileSync(backupPath, 'utf8')
+      writeExclusiveFile(targetPath, content)
+      try {
+        unlinkSync(backupPath)
+      } catch {
+        // The restored public file is authoritative; a stale backup is harmless.
+      }
+      return { ok: true }
+    } catch (fallbackError) {
+      return { ok: false, code: `${errorCode(renameError)}/${errorCode(fallbackError)}` }
+    }
+  }
 }
 
 export function writeLocalTokenFile(directory: string, token: string, fileName = 'token'): string {
@@ -188,37 +214,45 @@ export function writeLocalTokenFile(directory: string, token: string, fileName =
     tokenTemp = undefined
     tokenPublished = true
   } catch (error) {
+    const restoreFailures: string[] = []
     if (tokenPublished) {
       try {
         unlinkSync(tokenPath)
-      } catch {
-        // Keep the original publication failure.
+      } catch (cleanupError) {
+        restoreFailures.push(`published token cleanup failed (${errorCode(cleanupError)})`)
       }
       tokenPublished = false
     }
     if (markerPublished) {
       try {
         unlinkSync(markerPath)
-      } catch {
-        // Keep the original publication failure.
+      } catch (cleanupError) {
+        restoreFailures.push(`published metadata cleanup failed (${errorCode(cleanupError)})`)
       }
       markerPublished = false
     }
+    let markerRestored = true
     if (markerBackup) {
-      try {
-        renameSync(markerBackup, markerPath)
+      const result = restoreBackup(markerBackup, markerPath)
+      if (result.ok) {
         markerBackup = undefined
-      } catch {
-        // Keep the original publication failure.
+      } else {
+        markerRestored = false
+        restoreFailures.push(`metadata restoration failed (${result.code})`)
       }
     }
-    if (tokenBackup) {
-      try {
-        renameSync(tokenBackup, tokenPath)
+    if (!markerRestored) {
+      restoreFailures.push('previous credential retained in recovery backup instead of being restored alone')
+    } else if (tokenBackup) {
+      const result = restoreBackup(tokenBackup, tokenPath)
+      if (result.ok) {
         tokenBackup = undefined
-      } catch {
-        // Keep the original publication failure.
+      } else {
+        restoreFailures.push(`token restoration failed (${result.code})`)
       }
+    }
+    if (restoreFailures.length > 0) {
+      throw new Error(`Local token handoff restoration incomplete: ${restoreFailures.join('; ')}`)
     }
     throw error
   } finally {

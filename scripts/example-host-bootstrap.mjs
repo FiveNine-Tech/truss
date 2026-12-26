@@ -343,6 +343,144 @@ async function checkPermissions({ dir, env, label }) {
   }
 }
 
+function metadataFailurePreload(root, mode) {
+  const path = join(root, `metadata-failure-${mode}.mjs`)
+  writeFileSync(path, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const originalRename = fs.renameSync
+const originalOpen = fs.openSync
+let failedRenames = 0
+fs.renameSync = function (oldPath, newPath, ...args) {
+  const base = typeof newPath === 'string' ? newPath.slice(newPath.lastIndexOf('/') + 1) : ''
+  if (base === '.token-managed') {
+    if (${JSON.stringify(mode)} === 'incomplete' || failedRenames < 2) {
+      failedRenames += 1
+      const error = new Error('simulated metadata rename failure')
+      error.code = 'EIO'
+      throw error
+    }
+  }
+  return originalRename.call(this, oldPath, newPath, ...args)
+}
+if (${JSON.stringify(mode)} === 'incomplete') {
+  fs.openSync = function (path, ...args) {
+    const base = typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : ''
+    if (base === '.token-managed') {
+      const error = new Error('simulated metadata open failure')
+      error.code = 'EIO'
+      throw error
+    }
+    return originalOpen.call(this, path, ...args)
+  }
+}
+syncBuiltinESMExports()
+`, { mode: 0o600 })
+  return pathToFileURL(path).href
+}
+
+async function checkMetadataRecovery({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let initial
+  let failing
+  let recovered
+  let again
+  try {
+    initial = launchHost({ dir, env, dataDir })
+    const initialReady = await initial.ready
+    assert.ok(initialReady?.tokenFile, `${label} initial tokenFile missing`)
+    const previousToken = readFileSync(initialReady.tokenFile, 'utf8')
+    assert.equal(await stopHost(initial), 0)
+
+    failing = launchHost({ dir, env, dataDir, preload: metadataFailurePreload(root, 'double') })
+    assert.equal(await failing.ready, undefined, `${label} metadata EIO must prevent readiness`)
+    assert.equal((await failing.exited)[0], 1)
+    assert.equal(failing.stdout().trim(), '')
+    assert.equal(
+      failing.stdout().includes(previousToken) || failing.stderr().includes(previousToken),
+      false,
+      `${label} failed rotation output must not include the previous token`
+    )
+    assert.equal(readFileSync(initialReady.tokenFile, 'utf8'), previousToken)
+    assertNoTempFiles(dataDir)
+
+    recovered = launchHost({ dir, env, dataDir })
+    const recoveredReady = await recovered.ready
+    assert.ok(recoveredReady?.tokenFile, `${label} fault-cleared startup must succeed`)
+    const nextToken = readFileSync(recoveredReady.tokenFile, 'utf8')
+    assert.notEqual(nextToken, previousToken)
+    assert.notEqual(sdkProbe({ dir, env, ready: recoveredReady, token: previousToken }).status, 0)
+    assert.equal(sdkProbe({ dir, env, ready: recoveredReady, token: nextToken }).status, 0)
+    assert.equal(await stopHost(recovered), 0)
+
+    again = launchHost({ dir, env, dataDir })
+    const againReady = await again.ready
+    assert.ok(againReady?.tokenFile, `${label} repeated restart must succeed`)
+    const finalToken = readFileSync(againReady.tokenFile, 'utf8')
+    assert.notEqual(finalToken, nextToken)
+    assert.equal(sdkProbe({ dir, env, ready: againReady, token: finalToken }).status, 0)
+    assert.equal(await stopHost(again), 0)
+    assertNoTempFiles(dataDir)
+  } finally {
+    await killHost(initial)
+    await killHost(failing)
+    await killHost(recovered)
+    await killHost(again)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function checkIncompleteRestoration({ dir, env, label }) {
+  const root = mkdtempSync(join(env.TMPDIR ?? dir, 'host-bootstrap-'))
+  const dataDir = join(root, 'data')
+  let initial
+  let failing
+  let recovered
+  let again
+  try {
+    initial = launchHost({ dir, env, dataDir })
+    const initialReady = await initial.ready
+    assert.ok(initialReady?.tokenFile, `${label} initial tokenFile missing`)
+    const previousToken = readFileSync(initialReady.tokenFile, 'utf8')
+    assert.equal(await stopHost(initial), 0)
+
+    failing = launchHost({ dir, env, dataDir, preload: metadataFailurePreload(root, 'incomplete') })
+    assert.equal(await failing.ready, undefined, `${label} incomplete restoration must prevent readiness`)
+    assert.equal((await failing.exited)[0], 1)
+    assert.equal(failing.stdout().trim(), '')
+    assert.equal(
+      /restoration incomplete/i.test(failing.stderr()),
+      true,
+      `${label} incomplete restoration must emit an explicit diagnostic`
+    )
+    assert.equal(
+      failing.stdout().includes(previousToken) || failing.stderr().includes(previousToken),
+      false,
+      `${label} failure diagnostic must not include credentials`
+    )
+    assert.equal(existsSync(join(dataDir, 'token')), false, `${label} old token must not be published alone`)
+    assert.equal(existsSync(join(dataDir, '.token-managed')), false, `${label} metadata must not be orphaned`)
+
+    recovered = launchHost({ dir, env, dataDir })
+    const recoveredReady = await recovered.ready
+    assert.ok(recoveredReady?.tokenFile, `${label} fault-cleared startup must recover`)
+    const token = readFileSync(recoveredReady.tokenFile, 'utf8')
+    assert.equal(sdkProbe({ dir, env, ready: recoveredReady, token }).status, 0)
+    assert.equal(await stopHost(recovered), 0)
+
+    again = launchHost({ dir, env, dataDir })
+    const againReady = await again.ready
+    assert.ok(againReady?.tokenFile, `${label} repeated restart after incomplete restoration must succeed`)
+    assert.equal(await stopHost(again), 0)
+  } finally {
+    await killHost(initial)
+    await killHost(failing)
+    await killHost(recovered)
+    await killHost(again)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 export async function verifyExampleHostBootstrap({ dir, env, label }) {
   checkMemoryRejected({ dir, env, label })
   await checkAutoBootstrap({ dir, env, label })
@@ -350,4 +488,6 @@ export async function verifyExampleHostBootstrap({ dir, env, label }) {
   await checkCollisions({ dir, env, label })
   await checkRotationAndExplicit({ dir, env, label })
   await checkShortWriteFailure({ dir, env, label })
+  await checkMetadataRecovery({ dir, env, label })
+  await checkIncompleteRestoration({ dir, env, label })
 }
