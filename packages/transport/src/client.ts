@@ -56,6 +56,31 @@ interface RpcBudget {
   deadline?: number
 }
 
+type RpcValueParse = { ok: true; value: unknown } | { ok: false }
+
+interface RpcValueSchema {
+  safeParse(input: unknown): { success: true; data: unknown } | { success: false }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Add only missing schema-declared defaults; raw values and extensions stay authoritative.
+function applySchemaDefaults(raw: unknown, parsed: unknown): unknown {
+  if (raw === parsed) return raw
+  if (Array.isArray(raw) && Array.isArray(parsed)) {
+    if (raw.length !== parsed.length) return raw
+    return raw.map((value, index) => applySchemaDefaults(value, parsed[index]))
+  }
+  if (!isRecord(raw) || !isRecord(parsed)) return raw
+  const result: Record<string, unknown> = { ...raw }
+  for (const [key, parsedValue] of Object.entries(parsed)) {
+    result[key] = Object.hasOwn(raw, key) ? applySchemaDefaults(raw[key], parsedValue) : parsedValue
+  }
+  return result
+}
+
 export class TrussRpcClient {
   private readonly options: TrussRpcClientOptions
   private active: RpcConnection | null = null
@@ -623,18 +648,18 @@ export class TrussRpcClient {
     return new TrussRpcError('INVALID_RESPONSE', `Invalid ${method} RPC ${kind}`)
   }
 
-  private acceptsResult(method: UnaryRpcMethodName, value: unknown): boolean {
-    const spec = RPC_METHODS[method] as
-      | { result?: { safeParse(input: unknown): { success: boolean } } }
-      | undefined
-    return spec?.result?.safeParse(value).success === true
+  private parseResult(method: UnaryRpcMethodName, value: unknown): RpcValueParse {
+    const spec = RPC_METHODS[method] as { result?: RpcValueSchema } | undefined
+    const parsed = spec?.result?.safeParse(value)
+    if (!parsed || !parsed.success) return { ok: false }
+    return { ok: true, value: applySchemaDefaults(value, parsed.data) }
   }
 
-  private acceptsChunk(method: StreamingRpcMethodName, value: unknown): boolean {
-    const spec = RPC_METHODS[method] as
-      | { chunk?: { safeParse(input: unknown): { success: boolean } } }
-      | undefined
-    return spec?.chunk?.safeParse(value).success === true
+  private parseChunk(method: StreamingRpcMethodName, value: unknown): RpcValueParse {
+    const spec = RPC_METHODS[method] as { chunk?: RpcValueSchema } | undefined
+    const parsed = spec?.chunk?.safeParse(value)
+    if (!parsed || !parsed.success) return { ok: false }
+    return { ok: true, value: applySchemaDefaults(value, parsed.data) }
   }
 
   private dispatchFrame(frame: ServerWireFrame, connection: RpcConnection): void {
@@ -646,18 +671,20 @@ export class TrussRpcClient {
         pending.reject(new TrussRpcError(frame.error.code, frame.error.message, frame.error.data))
         return
       }
-      if (!this.acceptsResult(pending.method, frame.result)) {
+      const result = this.parseResult(pending.method, frame.result)
+      if (!result.ok) {
         pending.reject(this.invalidResponseError(pending.method, 'response'))
         return
       }
-      pending.resolve(frame.result)
+      pending.resolve(result.value)
       return
     }
 
     if (frame.kind === 'stream_chunk') {
       const stream = this.pendingStreams.get(frame.id)
       if (!stream || stream.connection !== connection) return
-      if (!this.acceptsChunk(stream.method, frame.chunk)) {
+      const chunk = this.parseChunk(stream.method, frame.chunk)
+      if (!chunk.ok) {
         stream.end(this.invalidResponseError(stream.method, 'stream chunk'))
         try {
           this.sendWireFrame(connection, { kind: 'cancel', id: frame.id })
@@ -666,7 +693,7 @@ export class TrussRpcClient {
         }
         return
       }
-      stream.push(frame.chunk)
+      stream.push(chunk.value)
       return
     }
 

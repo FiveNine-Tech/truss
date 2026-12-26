@@ -50,6 +50,31 @@ try {
     else assert.deepEqual(record.target, target)
     completed.push(`${record.taskId}:${record.status}:${record.assignedNodeId}:${record.attempts}`)
   }
+  const submissionKey = `installed-${workspace.id}`
+  const submitted = await client.runs.submit({
+    submissionKey,
+    workspaceId: workspace.id,
+    tasks: [smokeTask]
+  })
+  const replayed = await client.runs.submit({
+    submissionKey,
+    workspaceId: workspace.id,
+    tasks: [smokeTask]
+  })
+  assert.equal(replayed.id, submitted.id)
+  let submittedRun = submitted
+  const deadline = Date.now() + 8_000
+  while (submittedRun.status === 'running' && Date.now() < deadline) {
+    await delay(50)
+    submittedRun = await client.runs.get(submitted.id)
+  }
+  assert.equal(submittedRun.status, 'succeeded')
+  assert.equal(submittedRun.tasks[0]!.attempts, 1)
+  assert.equal((await client.runs.submit({
+    submissionKey,
+    workspaceId: workspace.id,
+    tasks: [smokeTask]
+  })).id, submitted.id)
 } finally {
   await client.close()
 }

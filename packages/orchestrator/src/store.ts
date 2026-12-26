@@ -21,6 +21,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
 import { cancelBlockedTasks, terminalStatus } from './run-state.js'
+import { runSubmissionFingerprint } from './submission.js'
 
 // A losing gate claim can briefly overlap the winner's follow-up writes.
 const WRITE_TIMEOUT_MS = 10
@@ -259,67 +260,121 @@ export class TrussStore {
     tasks: readonly TaskSpec[]
   }): RunRecord {
     this.getWorkspace(input.workspaceId)
+    const runId = this.transaction(() => this.insertRun(input).runId)
+    return this.getRun(runId)
+  }
+
+  submitRun(input: {
+    callerScope: string
+    submissionKey: string
+    workspaceId: string
+    title?: string
+    metadata: Record<string, unknown>
+    tasks: readonly TaskSpec[]
+    validate?: () => void
+  }): { runId: string; created: boolean } {
+    if (!input.callerScope) throw new Error('Caller scope is required for submission')
+    const requestFingerprint = runSubmissionFingerprint(input)
+    let result: { runId: string; created: boolean } | undefined
+    let createdEvent: StoredEvent | undefined
+    this.withClaimTimeout(() => {
+      this.transaction(() => {
+        const existing = this.db.prepare(
+          `SELECT request_fingerprint, run_id FROM run_submissions
+           WHERE caller_scope = ? AND submission_key = ?`
+        ).get(input.callerScope, input.submissionKey) as
+          | { request_fingerprint: string; run_id: string }
+          | undefined
+        if (existing) {
+          if (existing.request_fingerprint !== requestFingerprint) {
+            throw new TrussRpcError(
+              'CONFLICT',
+              `Submission key "${input.submissionKey}" was already used with different parameters`
+            )
+          }
+          result = { runId: String(existing.run_id), created: false }
+          return
+        }
+        input.validate?.()
+        this.getWorkspace(input.workspaceId)
+        const { runId, now } = this.insertRun(input)
+        const mapping = this.db.prepare(
+          `INSERT INTO run_submissions (
+            caller_scope, submission_key, request_fingerprint, run_id, created_at
+          ) VALUES (?, ?, ?, ?, ?)`
+        ).run(input.callerScope, input.submissionKey, requestFingerprint, runId, now)
+        if (!mapping.changes) throw new Error(`Cannot record submission ${input.submissionKey}`)
+        createdEvent = this.insertEvent(
+          { type: 'run.created', runId, workspaceId: input.workspaceId },
+          { runId, workspaceId: input.workspaceId }
+        )
+        result = { runId, created: true }
+      }, 'IMMEDIATE')
+    })
+    if (!result) throw new Error('Run submission did not settle')
+    if (createdEvent) this.publish(createdEvent)
+    return result
+  }
+
+  private insertRun(input: {
+    workspaceId: string
+    title?: string
+    metadata: Record<string, unknown>
+    tasks: readonly TaskSpec[]
+  }): { runId: string; now: string } {
     const runId = `run_${randomUUID().slice(0, 12)}`
     const now = new Date().toISOString()
-
-    this.db.exec('BEGIN')
-    try {
-      this.db
-        .prepare(
-          `INSERT INTO runs (id, workspace_id, title, status, metadata_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          runId,
-          input.workspaceId,
-          input.title ?? null,
-          'running',
-          JSON.stringify(input.metadata),
-          now,
-          now
-        )
-
-      const insertTask = this.db.prepare(
-        `INSERT INTO tasks (
-          run_id, task_id, title, executor_kind, depends_on_json, target_json,
-          input_json, gate_meta_json, status, assigned_node_id, current_dispatch_id,
-          attempts, max_retries, summary, output_json, error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    const run = this.db
+      .prepare(
+        `INSERT INTO runs (id, workspace_id, title, status, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
+      .run(
+        runId,
+        input.workspaceId,
+        input.title ?? null,
+        'running',
+        JSON.stringify(input.metadata),
+        now,
+        now
+      )
+    if (!run.changes) throw new Error(`Cannot create run ${runId}`)
 
-      for (const task of input.tasks) {
-        const gateMeta: InternalTaskMeta = {
-          gateBefore: task.gateBefore,
-          gateAfter: task.gateAfter
-        }
-        insertTask.run(
-          runId,
-          task.id,
-          task.title ?? null,
-          task.executorKind,
-          JSON.stringify(task.dependsOn),
-          task.target ? JSON.stringify(task.target) : null,
-          JSON.stringify(task.input),
-          JSON.stringify(gateMeta),
-          'pending',
-          null,
-          null,
-          0,
-          task.maxRetries,
-          null,
-          null,
-          null,
-          now,
-          now
-        )
+    const insertTask = this.db.prepare(
+      `INSERT INTO tasks (
+        run_id, task_id, title, executor_kind, depends_on_json, target_json,
+        input_json, gate_meta_json, status, assigned_node_id, current_dispatch_id,
+        attempts, max_retries, summary, output_json, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    for (const task of input.tasks) {
+      const gateMeta: InternalTaskMeta = {
+        gateBefore: task.gateBefore,
+        gateAfter: task.gateAfter
       }
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
+      const inserted = insertTask.run(
+        runId,
+        task.id,
+        task.title ?? null,
+        task.executorKind,
+        JSON.stringify(task.dependsOn),
+        task.target ? JSON.stringify(task.target) : null,
+        JSON.stringify(task.input),
+        JSON.stringify(gateMeta),
+        'pending',
+        null,
+        null,
+        0,
+        task.maxRetries,
+        null,
+        null,
+        null,
+        now,
+        now
+      )
+      if (!inserted.changes) throw new Error(`Cannot create task ${runId}/${task.id}`)
     }
-
-    return this.getRun(runId)
+    return { runId, now }
   }
 
   getRun(runId: string): RunRecord {
@@ -1223,7 +1278,7 @@ export class TrussStore {
   // --- Private Helpers ---
 
   private migrateSchema(): void {
-    const migrations = [() => this.createSchemaV1()]
+    const migrations = [() => this.createSchemaV1(), () => this.createSchemaV2()]
     const readVersion = () => {
       const version = this.db.prepare('PRAGMA user_version').get()?.user_version
       if (typeof version !== 'number' || version < 0) {
@@ -1361,6 +1416,20 @@ export class TrussStore {
         workspace_id TEXT,
         payload_json TEXT NOT NULL
       );
+    `)
+  }
+
+  private createSchemaV2(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS run_submissions (
+        caller_scope TEXT NOT NULL,
+        submission_key TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (caller_scope, submission_key)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS run_submissions_run_id ON run_submissions(run_id);
     `)
   }
 
