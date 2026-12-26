@@ -45,6 +45,7 @@ interface PendingStream {
 interface RpcConnection {
   id: number
   target: string
+  abort: AbortController
   pendingWs?: WebSocket | null
   ws: WebSocket | null
   socket: Socket | null
@@ -132,6 +133,7 @@ export class TrussRpcClient {
     const connection: RpcConnection = {
       id: ++this.nextConnectionId,
       target: this.options.endpoint,
+      abort: new AbortController(),
       ws: null,
       socket: null,
       ready: false,
@@ -199,6 +201,8 @@ export class TrussRpcClient {
     if (connection.closed) return Promise.resolve()
     connection.closing = true
     connection.ready = false
+    // Cancel preflight resolution and address lookup for this connection only.
+    connection.abort.abort()
     if (this.active === connection) this.active = null
     if (this.connecting?.connection === connection) this.connecting = undefined
     const error = explicit ? this.closeError(connection) : this.disconnectedError(connection)
@@ -537,8 +541,16 @@ export class TrussRpcClient {
     if (!parsed.hostname) {
       throw new TrussRpcError('INVALID_PARAMS', 'WebSocket endpoint requires a host')
     }
-    const target = await assertPlaintextWebSocketTarget(parsed)
-    if (connection.closing || connection.closed) {
+    let target: Awaited<ReturnType<typeof assertPlaintextWebSocketTarget>>
+    try {
+      target = await assertPlaintextWebSocketTarget(parsed, connection.abort.signal)
+    } catch (error) {
+      if (connection.abort.signal.aborted || connection.closing || connection.closed) {
+        throw new TrussRpcError('CANCELLED', 'Connection closed')
+      }
+      throw error
+    }
+    if (connection.abort.signal.aborted || connection.closing || connection.closed) {
       throw new TrussRpcError('CANCELLED', 'Connection closed')
     }
     const ws = new WebSocket(url, {
@@ -739,6 +751,7 @@ export class TrussRpcClient {
     if (connection.closed) return
     connection.closed = true
     connection.ready = false
+    connection.abort.abort()
     connection.ws = null
     connection.socket = null
     if (this.active === connection) this.active = null

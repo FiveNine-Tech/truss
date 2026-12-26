@@ -39,6 +39,43 @@ interface TlsHelpers {
 
 const tlsHelpersUrl = new URL('../../../scripts/test-tls-fixture.mjs', import.meta.url).href
 
+type Outcome<T> =
+  | { status: 'fulfilled'; value: T }
+  | { status: 'rejected'; error: unknown }
+
+function outcomeOf<T>(promise: Promise<T>): Promise<Outcome<T>> {
+  return promise.then(
+    (value) => ({ status: 'fulfilled', value }),
+    (error: unknown) => ({ status: 'rejected', error })
+  )
+}
+
+async function within<T>(promise: Promise<T>, ms = 400): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function failLookup(callback: (...args: any[]) => void, error: Error): void {
+  callback(error)
+}
+
+function completeLoopbackLookup(
+  options: { all?: boolean },
+  callback: (...args: any[]) => void
+): void {
+  if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }])
+  else callback(null, '127.0.0.1', 4)
+}
+
 async function loadTlsHelpers(): Promise<TlsHelpers> {
   return (await import(tlsHelpersUrl)) as TlsHelpers
 }
@@ -180,6 +217,182 @@ test('does not follow redirects to other WebSocket targets', async (t) => {
   assert.equal(upgrades, 1)
   assert.equal(target.connections(), 0)
   assert.equal(target.frames.length, 0)
+})
+
+test('closing cancels pending plaintext preflight and ignores late resolver completion', {
+  timeout: 20000
+}, async (t) => {
+  const dnsHelpersUrl = new URL('../../../scripts/test-dns-fixture.mjs', import.meta.url).href
+  const { installSyntheticDns } = (await import(dnsHelpersUrl)) as {
+    installSyntheticDns(options: {
+      preflight?: (context: {
+        hostname: string
+        options: { all?: boolean }
+        call: number
+      }) => unknown
+      dial?: (context: {
+        hostname: string
+        options: { all?: boolean }
+        callback: (...args: any[]) => void
+        call: number
+      }) => void
+    }): { restore(): void }
+  }
+
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const server = await startCountingWsServer()
+    const token = `synthetic-preflight-${outcome}`
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    let release!: () => void
+    const held = new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      release = () => {
+        if (outcome === 'resolve') resolve([{ address: '127.0.0.1', family: 4 }])
+        else reject(new Error('synthetic late DNS failure'))
+      }
+    })
+    let markCalled!: () => void
+    const called = new Promise<void>((resolve) => { markCalled = resolve })
+    const synthetic = installSyntheticDns({
+      preflight: ({ call }) => {
+        if (call === 1) {
+          markCalled()
+          return held
+        }
+        return [{ address: '127.0.0.1', family: 4 }]
+      },
+      dial: ({ options, callback }) => completeLoopbackLookup(options, callback)
+    })
+    try {
+      const client = new TrussRpcClient({
+        endpoint: `ws://preflight-held.test:${server.port}`,
+        token
+      }, 'sdk')
+      const connecting = outcomeOf(client.connect())
+      const call = outcomeOf(client.call('node.info'))
+      await called
+      const closing = outcomeOf(client.close())
+      assert.equal((await within(closing, 400)).status, 'fulfilled')
+      for (const result of [await within(connecting, 400), await within(call, 400)]) {
+        assert.equal(result.status, 'rejected')
+        assert.equal((result.error as TrussRpcError).code, 'CANCELLED')
+        assert.match((result.error as Error).message, /Connection closed/)
+        assert.equal((result.error as Error).message.includes(token), false)
+      }
+      assert.equal(server.connections(), 0)
+      assert.equal(server.frames.length, 0)
+
+      release()
+      await delay(30)
+      assert.equal(server.connections(), 0)
+      assert.equal(server.frames.length, 0)
+      assert.deepEqual(unhandled, [])
+
+      const reconnect = new TrussRpcClient({
+        endpoint: `ws://preflight-held.test:${server.port}`,
+        token
+      }, 'sdk')
+      try {
+        await reconnect.connect()
+        assert.equal(server.connections(), 1)
+        assert.equal(server.frames.filter((frame) => frame.token === token).length, 1)
+      } finally {
+        await reconnect.close()
+      }
+      await delay(20)
+      assert.deepEqual(unhandled, [])
+    } finally {
+      synthetic.restore()
+      process.off('unhandledRejection', onUnhandled)
+      await server.stop()
+    }
+  }
+})
+
+test('closing cancels pending dial lookup and ignores a late lookup result', {
+  timeout: 20000
+}, async (t) => {
+  const dnsHelpersUrl = new URL('../../../scripts/test-dns-fixture.mjs', import.meta.url).href
+  const { installSyntheticDns } = (await import(dnsHelpersUrl)) as {
+    installSyntheticDns(options: {
+      preflight?: (context: {
+        hostname: string
+        options: { all?: boolean }
+        call: number
+      }) => unknown
+      dial?: (context: {
+        hostname: string
+        options: { all?: boolean }
+        callback: (...args: any[]) => void
+        call: number
+      }) => void
+    }): { restore(): void }
+  }
+
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const server = await startCountingWsServer()
+    const token = `synthetic-dial-${outcome}`
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    let releaseDial!: () => void
+    let markDialCalled!: () => void
+    const dialCalled = new Promise<void>((resolve) => { markDialCalled = resolve })
+    const synthetic = installSyntheticDns({
+      preflight: () => [{ address: '127.0.0.1', family: 4 }],
+      dial: ({ options, callback, call }) => {
+        if (call === 1) {
+          releaseDial = () => {
+            if (outcome === 'resolve') completeLoopbackLookup(options, callback)
+            else failLookup(callback, new Error('synthetic late dial lookup failure'))
+          }
+          markDialCalled()
+          return
+        }
+        completeLoopbackLookup(options, callback)
+      }
+    })
+    try {
+      const client = new TrussRpcClient({
+        endpoint: `ws://dial-held.test:${server.port}`,
+        token
+      }, 'sdk')
+      const connecting = outcomeOf(client.connect())
+      await dialCalled
+      const closing = outcomeOf(client.close())
+      assert.equal((await within(closing, 400)).status, 'fulfilled')
+      const result = await within(connecting, 400)
+      assert.equal(result.status, 'rejected')
+      assert.equal((result.error as TrussRpcError).code, 'CANCELLED')
+      assert.equal(server.connections(), 0)
+      assert.equal(server.frames.length, 0)
+
+      releaseDial()
+      await delay(30)
+      assert.equal(server.connections(), 0)
+      assert.equal(server.frames.length, 0)
+      assert.deepEqual(unhandled, [])
+
+      const reconnect = new TrussRpcClient({
+        endpoint: `ws://dial-held.test:${server.port}`,
+        token
+      }, 'sdk')
+      try {
+        await reconnect.connect()
+        assert.equal(server.connections(), 1)
+        assert.equal(server.frames.filter((frame) => frame.token === token).length, 1)
+      } finally {
+        await reconnect.close()
+      }
+      await delay(20)
+      assert.deepEqual(unhandled, [])
+    } finally {
+      synthetic.restore()
+      process.off('unhandledRejection', onUnhandled)
+      await server.stop()
+    }
+  }
 })
 
 test('rejects untrusted certificates and hostname mismatches without sending credentials', { timeout: 20000 }, async (t) => {
