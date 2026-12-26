@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
+import type { TaskTarget } from '@truss/protocol'
+import { TrussRpcClient } from '@truss/transport'
 import { generateNodeIdentity, isNodeId, TrussRuntime } from './index.js'
 
 interface Host extends TrussRuntime {
@@ -89,7 +91,7 @@ function fixture(
       db.close()
     }
   }
-  async function run(node: string, requiredCapabilities: string[] = []) {
+  async function run(node: TaskTarget['node'], requiredCapabilities: string[] = []) {
     coordinator.starts.length = 0
     a.starts.length = 0
     b.starts.length = 0
@@ -109,7 +111,7 @@ function fixture(
     await t.waitFor(() => assert.ok(['failed', 'succeeded'].includes(read().status)))
     return { task: read(), rows: dispatchRows(run.id) }
   }
-  return { a, b, getCoordinator, restartCoordinator, listen, run }
+  return { a, b, bDataDir, workspace, getCoordinator, restartCoordinator, listen, run }
 }
 
 test('generated node IDs use the reserved exact-match format', () => {
@@ -267,4 +269,135 @@ test('unseen generated IDs never fall back to a coordinator with the same name',
   assert.match(result.task.error ?? '', /not connected/)
   assert.deepEqual([getCoordinator().starts, a.starts], [[], []])
   assert.deepEqual(result.rows, [{ node_id: '', status: 'failed' }])
+})
+
+
+for (const aliasFirst of [false, true]) {
+  test(`explicit node ID selector pins custom IDs without name fallback (alias first: ${aliasFirst})`, async (t) => {
+    const { a, b, bDataDir, getCoordinator, restartCoordinator, listen, run } = fixture(t, 'worker-42', {
+      bNodeId: 'worker-42',
+      aCapabilities: ['gpu']
+    })
+    const connectA = await listen(a)
+    const connectB = await listen(b)
+    const select = { id: 'worker-42' }
+    const bId = b.identity.nodeId
+    assert.equal(bId, 'worker-42')
+    const starts = () => [getCoordinator().starts, a.starts, b.starts]
+    const failed = async (node: TaskTarget['node'], pattern: RegExp, capabilities: string[] = []) => {
+      const result = await run(node, capabilities)
+      assert.equal(result.task.status, 'failed')
+      assert.equal(result.task.assignedNodeId, null)
+      assert.match(result.task.error ?? '', pattern)
+      assert.deepEqual(starts(), [[], [], []])
+      assert.deepEqual(result.rows, [{ node_id: '', status: 'failed' }])
+      return result
+    }
+    const succeeded = async (node: TaskTarget['node'], label: string, id: string, capabilities: string[] = []) => {
+      const result = await run(node, capabilities)
+      assert.equal(result.task.status, 'succeeded')
+      assert.equal(result.task.assignedNodeId, id)
+      assert.deepEqual(starts(), label === 'C' ? [['C'], [], []] : [[], [], ['B']])
+      assert.deepEqual(result.rows, [{ node_id: id, status: 'succeeded' }])
+      return result
+    }
+
+    // The coordinator shares the custom ID as its name, but no peer has that ID yet.
+    await failed(select, /not connected/)
+    if (aliasFirst) {
+      await connectA('worker-42')
+      await failed(select, /not connected/)
+      await assert.rejects(connectB('unique', 'wrong-fingerprint'), /fingerprint mismatch/)
+      await failed(select, /not connected/)
+      await connectB('unique')
+    } else {
+      await connectB('unique')
+      await succeeded(select, 'B', bId)
+      await connectA('worker-42')
+    }
+
+    await succeeded(select, 'B', bId)
+    await failed(select, /lacks capabilities \[gpu\]/, ['gpu'])
+    await succeeded('worker-42', 'B', bId)
+    await succeeded('unique', 'B', bId)
+    await succeeded('local', 'C', getCoordinator().identity.nodeId)
+
+    await getCoordinator().federation.disconnectPeer(bId)
+    await failed(select, /not connected/)
+    await assert.rejects(connectB('unique', 'wrong-fingerprint'), /fingerprint mismatch/)
+    await failed(select, /not connected/)
+    await connectB('unique', b.identity.fingerprint)
+    await succeeded(select, 'B', bId)
+
+    await getCoordinator().federation.closeAll()
+    await connectA('worker-42')
+    await failed(select, /not connected/)
+    await connectB('unique')
+    await succeeded(select, 'B', bId)
+
+    await restartCoordinator()
+    await failed(select, /not connected/)
+    await connectA('worker-42')
+    await failed(select, /not connected/)
+    await connectB('unique')
+    await succeeded(select, 'B', bId)
+
+    await b.close()
+    await t.waitFor(() => {
+      assert.equal(
+        getCoordinator().federation.listPeers().find((peer) => peer.nodeId === bId)?.status,
+        'disconnected'
+      )
+    })
+    const restartedB = createHost('B', 'b', bDataDir)
+    t.after(() => restartedB.close())
+    assert.equal(restartedB.identity.nodeId, bId)
+    const connectRestartedB = await listen(restartedB)
+    await connectRestartedB('unique')
+    restartedB.starts.length = 0
+    const afterWorkerRestart = await run(select)
+    assert.equal(afterWorkerRestart.task.status, 'succeeded')
+    assert.equal(afterWorkerRestart.task.assignedNodeId, bId)
+    assert.deepEqual([getCoordinator().starts, a.starts, restartedB.starts], [[], [], ['B']])
+    assert.deepEqual(afterWorkerRestart.rows, [{ node_id: bId, status: 'succeeded' }])
+    await restartedB.close()
+  })
+}
+
+test('explicit selector targets round-trip through RPC and survive restart', async (t) => {
+  const { b, workspace, getCoordinator, restartCoordinator, listen } = fixture(t, 'home', {
+    bNodeId: 'worker-42'
+  })
+  await (await listen(b))('unique')
+  const coordinator = getCoordinator()
+  const server = await coordinator.listen({ token: 'rpc', ws: { host: '127.0.0.1', port: 0 } })
+  const client = new TrussRpcClient({
+    endpoint: `ws://127.0.0.1:${server.wsPort}`,
+    token: 'rpc'
+  })
+  t.after(() => client.close())
+  const run = await client.call('run.create', {
+    workspaceId: workspace.id,
+    metadata: {},
+    tasks: [{
+      id: 'task',
+      executorKind: 'probe',
+      dependsOn: [],
+      input: {},
+      maxRetries: 0,
+      target: { node: { id: 'worker-42' } }
+    }]
+  })
+  const read = () => coordinator.store.getTask(run.id, 'task')
+  await t.waitFor(() => assert.ok(['succeeded', 'failed'].includes(read().status)))
+  const task = await client.call('task.get', { runId: run.id, taskId: 'task' })
+  assert.equal(task.status, 'succeeded')
+  assert.equal(task.assignedNodeId, 'worker-42')
+  assert.deepEqual(task.target, { node: { id: 'worker-42' } })
+
+  await restartCoordinator()
+  const persisted = getCoordinator().store.getTask(run.id, 'task')
+  assert.equal(persisted.status, 'succeeded')
+  assert.equal(persisted.assignedNodeId, 'worker-42')
+  assert.deepEqual(persisted.target, { node: { id: 'worker-42' } })
 })
