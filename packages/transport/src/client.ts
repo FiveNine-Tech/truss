@@ -15,9 +15,13 @@ import {
   type UnaryRpcMethodName
 } from '@truss/protocol'
 import { TrussRpcError } from './error.js'
+import {
+  assertPlaintextWebSocketTarget,
+  toTransportConnectionError
+} from './transport-security.js'
 
 export interface TrussRpcClientOptions {
-  /** Endpoint URL: "ws://host:port", "wss://host:port", "unix:///path/to.sock", or "pipe://name". */
+  /** Endpoint URL: "ws://host:port" (loopback only), "wss://host:port", "unix:///path/to.sock", or "pipe://name". */
   endpoint: string
   token: string
   defaultTimeoutMs?: number
@@ -526,7 +530,22 @@ export class TrussRpcClient {
 
   private async connectWs(connection: RpcConnection, url: string): Promise<void> {
     connection.target = url
-    const ws = new WebSocket(url)
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      throw new TrussRpcError('INVALID_PARAMS', `Unsupported endpoint scheme: ${url}`)
+    }
+    if (!parsed.hostname) {
+      throw new TrussRpcError('INVALID_PARAMS', 'WebSocket endpoint requires a host')
+    }
+    const target = await assertPlaintextWebSocketTarget(parsed)
+    if (connection.closing || connection.closed) {
+      throw new TrussRpcError('CANCELLED', 'Connection closed')
+    }
+    const ws = new WebSocket(url, {
+      followRedirects: false,
+      rejectUnauthorized: true,
+      ...target
+    })
     // Late transport errors after an aborted upgrade must not go unhandled.
     ws.on('error', () => {})
     connection.pendingWs = ws
@@ -556,7 +575,11 @@ export class TrussRpcClient {
       const onError = (err: Error): void => {
         const abandoned = connection.pendingWs !== ws || connection.closing
         if (connection.pendingWs === ws) connection.pendingWs = null
-        finish(abandoned ? new TrussRpcError('CANCELLED', 'Connection closed') : err)
+        finish(
+          abandoned
+            ? new TrussRpcError('CANCELLED', 'Connection closed')
+            : toTransportConnectionError(err)
+        )
       }
       const onClose = (): void => {
         const abandoned = connection.pendingWs !== ws || connection.closing

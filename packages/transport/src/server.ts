@@ -45,6 +45,7 @@ export interface TrussRpcServerOptions {
   /** Additional accepted bearer tokens. Each token is a distinct caller scope. */
   additionalTokens?: readonly string[]
   handlers: RpcHandlerMap
+  /** Plaintext WebSocket listener; keep it on loopback or behind trusted TLS termination. */
   ws?: { host?: string; port: number }
   socketPath?: string
 }
