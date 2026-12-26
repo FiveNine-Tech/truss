@@ -7,6 +7,7 @@ import test, { type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import type { RuntimeEventEnvelope, TaskTarget } from '@truss/protocol'
 import { TrussOrchestrator } from '@truss/orchestrator'
+import { TrussRpcClient } from '@truss/transport'
 import { TrussRuntime } from './index.js'
 
 function fixture(t: TestContext) {
@@ -46,7 +47,7 @@ function fixture(t: TestContext) {
       return [event.type]
     })
   }
-  return { runtime, store, orchestrator, nodeId, db, start, rows, timeline }
+  return { runtime, store, orchestrator, workspace, nodeId, db, start, rows, timeline }
 }
 
 test('commits the dispatch before start and publishes synchronous success once', async (t) => {
@@ -246,8 +247,13 @@ test('cancellation on running prevents local and both peer launches', async (t) 
     name: 'alias', url: `ws://127.0.0.1:${server.wsPort}`, token: 'test'
   })
   const remote = t.mock.method(runtime.federation, 'dispatchOnPeer')
+  let nested = false
   store.onEvent(({ event }) => {
     if (event.type === 'task.status' && event.status === 'running') {
+      if (!nested) {
+        nested = true
+        start({ node: 'local' })
+      }
       void orchestrator.cancelRun(event.runId)
     }
   })
@@ -257,7 +263,7 @@ test('cancellation on running prevents local and both peer launches', async (t) 
   }
   await setImmediate()
   assert.deepEqual([starts.length, remote.mock.callCount()], [0, 0])
-  assert.deepEqual(rows().map((row) => [row.status, row.finished]), Array(3).fill(['cancelled', 1]))
+  assert.deepEqual(rows().map((row) => [row.status, row.finished]), Array(4).fill(['cancelled', 1]))
 })
 
 test('cancellation closes an unplaced attempt before a blocked hook rejects', async (t) => {
@@ -364,3 +370,123 @@ for (const [mode, trigger, action] of [
     ))
   })
 }
+
+test('a reentrant completion preserves the review batch over WebSocket', { timeout: 5000 }, async (t) => {
+  const { runtime, store, workspace, orchestrator, timeline } = fixture(t)
+  const finish = new Map<string, () => void>()
+  runtime.registerExecutor({
+    kind: 'test',
+    async start({ dispatchId, taskId, emit }) {
+      finish.set(taskId, () => emit({ type: 'completed', summary: 'ok', ts: Date.now() }))
+      return { dispatchId, async cancel() {} }
+    }
+  })
+  const { id: runId } = orchestrator.createAndStartRun({
+    workspaceId: workspace.id,
+    metadata: {},
+    tasks: ['a', 'b'].map((id) => ({
+      id, executorKind: 'test', dependsOn: [], input: {}, maxRetries: 0, gateAfter: id === 'a'
+    }))
+  })
+  const server = await runtime.listen({ token: 'test', ws: { host: '127.0.0.1', port: 0 } })
+  const client = new TrussRpcClient({ endpoint: `ws://127.0.0.1:${server.wsPort}`, token: 'test' })
+  const live: RuntimeEventEnvelope[] = []
+  const controller = new AbortController()
+  try {
+    for await (const env of client.subscribe(
+      'events.subscribe', { runId, afterSeq: 0 }, { signal: controller.signal }
+    )) {
+      live.push(env)
+      if (env.seq === 5) {
+        // Replay has reached both starts. The next events must arrive live.
+        store.onEvent(({ event }) => {
+          if (event.type === 'task.status' && event.status === 'review_gate') finish.get('b')!()
+        })
+        finish.get('a')!()
+      }
+      if (env.seq === 10) controller.abort()
+    }
+    assert.deepEqual(live.slice(6).map(({ seq, event }) => [seq, event.type]), [
+      [7, 'task.status'], [8, 'gate.opened'], [9, 'worker.event'], [10, 'task.status']
+    ])
+    assert.deepEqual(live, store.listEvents({ runId }))
+    timeline()
+  } finally {
+    controller.abort()
+    await client.close()
+  }
+})
+
+for (const trigger of [
+  "INSERT ON events WHEN json_extract(NEW.payload_json, '$.type') = 'run.status'",
+  'UPDATE OF status ON runs'
+]) {
+  test(`startup failure rolls back run convergence on ignored ${trigger}`, async (t) => {
+    const { runtime, store, db, start, timeline } = fixture(t)
+    db.exec(`CREATE TRIGGER fault BEFORE ${trigger} BEGIN SELECT RAISE(IGNORE); END`)
+    runtime.registerExecutor({ kind: 'test', start() { throw new Error('cannot start') } })
+    const run = start()
+    await setImmediate()
+    assert.equal(store.getTask(run.id, 'a').status, 'failed')
+    assert.equal(store.getRun(run.id).status, 'running')
+    assert.ok(!store.listEvents({ runId: run.id }).some(({ event }) => event.type === 'run.status'))
+    timeline()
+  })
+}
+
+for (const fault of ['finish', 'diagnostic', 'worker.event']) {
+  test(`a terminal worker rejects fresh input after a failed ${fault} write`, async (t) => {
+    const { runtime, orchestrator, store, db, start, rows } = fixture(t)
+    let finish!: () => void
+    let inputs = 0
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        emit({ type: 'question', questionId: 'q', prompt: 'Continue?', ts: Date.now() })
+        finish = () => emit({ type: 'completed', summary: 'done', ts: Date.now() })
+        return { dispatchId, async sendInput() { inputs++ }, async cancel() {} }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const trigger = fault === 'worker.event'
+      ? "INSERT ON events WHEN json_extract(NEW.payload_json, '$.type') = 'worker.event'"
+      : 'UPDATE OF status ON dispatches'
+    db.exec(`CREATE TRIGGER fault BEFORE ${trigger} BEGIN SELECT RAISE(IGNORE); END`)
+    if (fault === 'diagnostic') {
+      db.exec('CREATE TRIGGER diag BEFORE UPDATE OF error ON tasks BEGIN SELECT RAISE(IGNORE); END')
+    }
+    finish()
+    await setImmediate()
+    const task = store.getTask(run.id, 'a')
+    assert.equal(task.status, 'paused_question')
+    if (fault === 'worker.event') assert.match(task.error ?? '', /worker.event/)
+    if (fault === 'diagnostic') {
+      assert.throws(() => store.recordSettlementError(task.currentDispatchId!, 'test'), /ignored/)
+    }
+    const events = store.listEvents({ runId: run.id })
+    db.exec('DROP TRIGGER fault; DROP TRIGGER IF EXISTS diag')
+    finish()
+    await assert.rejects(orchestrator.sendTaskInput(run.id, 'a', { text: 'late' }), /does not accept input/)
+    assert.equal(inputs, 0)
+    assert.deepEqual(store.getTask(run.id, 'a'), task)
+    assert.deepEqual(store.listEvents({ runId: run.id }), events)
+    assert.equal((await orchestrator.cancelRun(run.id)).status, 'cancelled')
+    assert.equal(rows()[0]?.status, 'cancelled')
+  })
+}
+
+test('an ignored diagnostic is a write failure only while the claim is eligible', (t) => {
+  const { store, workspace, db } = fixture(t)
+  const run = store.createRun({
+    workspaceId: workspace.id, metadata: {},
+    tasks: [{ id: 'a', executorKind: 'test', dependsOn: [], input: {}, maxRetries: 0 }]
+  })
+  const task = store.updateTask(run.id, 'a', { status: 'ready' })
+  db.exec(`CREATE TRIGGER fault BEFORE UPDATE OF status ON tasks WHEN OLD.status = 'ready'
+           BEGIN SELECT RAISE(IGNORE); END`)
+  const fail = () => store.failReadyTask(workspace.id, task, 'cannot claim')
+  assert.throws(fail, /ignored/)
+  store.updateRunStatus(run.id, 'cancelled')
+  assert.equal(fail(), false)
+})

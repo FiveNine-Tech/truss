@@ -36,6 +36,7 @@ export type DispatchSettlement = {
 
 export class TrussStore {
   private readonly db: DatabaseSync
+  private pendingEvents?: RuntimeEventEnvelope[]
   private readonly eventListeners = new Set<(envelope: RuntimeEventEnvelope) => void>()
 
   constructor(dbPath: string) {
@@ -65,8 +66,24 @@ export class TrussStore {
     return envelope
   }
 
-  private publish(envelope: RuntimeEventEnvelope): void {
-    for (const listener of this.eventListeners) listener(envelope)
+  get isPublishing(): boolean {
+    return this.pendingEvents !== undefined
+  }
+
+  private publish(...events: RuntimeEventEnvelope[]): void {
+    // A listener can commit another batch before the current batch finishes.
+    if (this.pendingEvents) {
+      this.pendingEvents.push(...events)
+      return
+    }
+    this.pendingEvents = events
+    try {
+      for (const envelope of events) {
+        for (const listener of this.eventListeners) listener(envelope)
+      }
+    } finally {
+      this.pendingEvents = undefined
+    }
   }
 
   private insertEvent(
@@ -300,6 +317,21 @@ export class TrussStore {
       .run(status, now, runId)
   }
 
+  finishRun(run: RunRecord, status: Exclude<RunStatus, 'running'>): void {
+    const { id: runId, workspaceId } = run
+    const event = this.transaction(() => {
+      const result = this.db
+        .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'`)
+        .run(status, new Date().toISOString(), runId)
+      if (!result.changes) {
+        if (this.getRun(runId).status === 'running') throw new Error('Run update was ignored')
+        return
+      }
+      return this.insertEvent({ type: 'run.status', runId, status }, { runId, workspaceId })
+    })
+    if (event) this.publish(event)
+  }
+
   getTask(runId: string, taskId: string): TaskRecord {
     const row = this.db
       .prepare(`SELECT * FROM tasks WHERE run_id = ? AND task_id = ?`)
@@ -325,6 +357,14 @@ export class TrussStore {
     return rows.map((r) => this.mapTask(r))
   }
 
+  private isClaimable(runId: string, taskId: string, attempts: number): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM tasks JOIN runs ON runs.id = tasks.run_id
+       WHERE run_id = ? AND task_id = ? AND attempts = ? AND tasks.status = 'ready'
+         AND runs.status = 'running'`
+    ).get(runId, taskId, attempts)
+  }
+
   claimReadyTask(
     runId: string,
     taskId: string,
@@ -343,12 +383,7 @@ export class TrussStore {
         )
         .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
       if (!row) {
-        const current = this.db.prepare(
-          `SELECT 1 FROM tasks JOIN runs ON runs.id = tasks.run_id
-           WHERE run_id = ? AND task_id = ? AND attempts = ? AND tasks.status = 'ready'
-             AND runs.status = 'running'`
-        ).get(runId, taskId, expectedAttempts)
-        if (current) throw new Error('Task claim was ignored')
+        if (this.isClaimable(runId, taskId, expectedAttempts)) throw new Error('Task claim was ignored')
         return
       }
       const task = this.mapTask(row)
@@ -366,7 +401,10 @@ export class TrussStore {
          WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
            AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')`
       ).run(error, new Date().toISOString(), runId, taskId, attempts)
-      if (!result.changes) return
+      if (!result.changes) {
+        if (this.isClaimable(runId, taskId, attempts)) throw new Error('Claim diagnostic was ignored')
+        return
+      }
       return this.insertEvent(
         { type: 'task.status', runId, taskId, status: 'failed', error },
         { runId, workspaceId }
@@ -509,16 +547,17 @@ export class TrussStore {
       return events
     })
     if (!events) return false
-    // Listeners may synchronously cancel or schedule another attempt.
-    for (const event of events) this.publish(event)
+    this.publish(...events)
     return true
   }
 
   recordSettlementError(dispatchId: string, message: string): void {
-    this.db.prepare(
-      `UPDATE tasks SET error = ?, updated_at = ?
-       WHERE current_dispatch_id = ? AND status IN ('running', 'paused_question')`
-    ).run(message, new Date().toISOString(), dispatchId)
+    const active = "current_dispatch_id = ? AND status IN ('running', 'paused_question')"
+    const result = this.db.prepare(`UPDATE tasks SET error = ?, updated_at = ? WHERE ${active}`)
+      .run(message, new Date().toISOString(), dispatchId)
+    if (!result.changes && this.db.prepare(`SELECT 1 FROM tasks WHERE ${active}`).get(dispatchId)) {
+      throw new Error('Settlement diagnostic was ignored')
+    }
   }
 
   // --- Decision Gates ---

@@ -100,13 +100,7 @@ export class TrussOrchestrator {
       }
     }
 
-    if (settled) {
-      this.store.updateRunStatus(runId, 'cancelled')
-      this.store.appendEvent(
-        { type: 'run.status', runId, status: 'cancelled' },
-        { runId, workspaceId: run.workspaceId }
-      )
-    }
+    if (settled) this.finishRun(run, 'cancelled')
     await Promise.allSettled(handles.map(async (handle) => handle.cancel(reason)))
     return this.store.getRun(runId)
   }
@@ -287,6 +281,8 @@ export class TrussOrchestrator {
   }
 
   private async launchTask(run: RunRecord, workspace: Workspace, candidate: TaskRecord): Promise<void> {
+    // Nested launches must let running listeners cancel before starting external work.
+    if (this.store.isPublishing) await Promise.resolve()
     const dispatchId = `dsp_${randomUUID().slice(0, 12)}`
     // A worker can reenter scheduling and start a retry before an earlier start returns.
     let task
@@ -356,10 +352,18 @@ export class TrussOrchestrator {
         (event, eventNodeId) => {
           try {
             if (!place(eventNodeId)) return
-            ended = event.type === 'completed' || event.type === 'failed'
+            const terminal = event.type === 'completed' || event.type === 'failed'
+            if (terminal) {
+              ended = true
+              this.activeHandles.delete(dispatchId)
+            }
             void this.handleWorkerEvent(
               run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event
-            ).catch((error) => process.emitWarning(`Dispatch ${dispatchId}: ${error}`))
+            ).catch((error) => {
+              const message = `Dispatch ${dispatchId}: ${error}`
+              if (terminal) this.reportSettlementError(dispatchId, message)
+              else process.emitWarning(message)
+            })
           } catch (error) {
             failStart(error)
           }
@@ -389,13 +393,17 @@ export class TrussOrchestrator {
     } catch (error) {
       const cause = 'error' in result ? ` (${result.error})` : ''
       const message = `Cannot settle ${dispatchId} as ${result.status}${cause}: ${error}`
-      process.emitWarning(message)
-      try {
-        this.store.recordSettlementError(dispatchId, message)
-      } catch (failure) {
-        process.emitWarning(`Cannot record settlement error for ${dispatchId}: ${failure}`)
-      }
+      this.reportSettlementError(dispatchId, message)
       return false
+    }
+  }
+
+  private reportSettlementError(dispatchId: string, message: string): void {
+    process.emitWarning(message)
+    try {
+      this.store.recordSettlementError(dispatchId, message)
+    } catch (failure) {
+      process.emitWarning(`Cannot record settlement error for ${dispatchId}: ${failure}`)
     }
   }
 
@@ -494,10 +502,14 @@ export class TrussOrchestrator {
     const allSucceeded = run.tasks.every((t) => t.status === 'succeeded')
     const nextStatus = allSucceeded ? 'succeeded' : anyFailed ? 'failed' : 'cancelled'
 
-    this.store.updateRunStatus(runId, nextStatus)
-    this.store.appendEvent(
-      { type: 'run.status', runId, status: nextStatus },
-      { runId, workspaceId: run.workspaceId }
-    )
+    this.finishRun(run, nextStatus)
+  }
+
+  private finishRun(run: RunRecord, status: Exclude<RunRecord['status'], 'running'>): void {
+    try {
+      this.store.finishRun(run, status)
+    } catch (error) {
+      process.emitWarning(`Cannot finish run ${run.id} as ${status}: ${error}`)
+    }
   }
 }
