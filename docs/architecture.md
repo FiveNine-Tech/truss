@@ -72,4 +72,5 @@ Every `Run`, `Task`, `Dispatch`, `Gate`, `Artifact`, `Annotation`, `MailMessage`
 - Approved/ready tasks are dispatched either locally or via `FederationManager` to a matching peer node (by explicit `targetNode` or `requiredCapabilities`).
 - Workers emit structured `WorkerEvent`s (`log`, `progress`, `message`, `artifact`, `question`, `completed`, `failed`).
 - If `gateAfter` is true, a completed worker enters `review_gate`; resolving with `revise` re-queues the task with feedback injected into its next dispatch input.
+- Retrying `gate.resolve` with the same gate ID, decision, feedback and actor returns the stored answer without new events or dispatches. The actor defaults to `operator`. Omitted feedback differs from an empty string. A conflicting answer or a stale open gate returns `CONFLICT`.
 - Failures honor per-task `maxRetries` before transitioning the task (and dependent run) to `failed`.

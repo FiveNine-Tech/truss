@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { setImmediate, setTimeout } from 'node:timers/promises'
 import type {
   Artifact,
-  GateDecision,
   GateRecord,
+  RpcParamsOutput,
   RunRecord,
   TaskRecord,
   TaskSpec,
@@ -13,7 +14,7 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
 import { validateTaskDag } from './dag.js'
-import type { TrussStore } from './store.js'
+import type { DispatchSettlement, TrussStore } from './store.js'
 
 export interface DispatchStartParams {
   runId: string
@@ -29,12 +30,20 @@ export interface DispatchStartParams {
 export interface DispatchRunner {
   startDispatch(
     params: DispatchStartParams,
-    onEvent: (event: WorkerEvent, nodeId: string) => void
+    onEvent: (event: WorkerEvent, nodeId: string) => void,
+    onAssigned?: (nodeId: string) => void
   ): Promise<{ nodeId: string; handle: WorkerHandle }>
 }
 
 export interface OrchestratorHooks {
   onArtifactCreated?(artifact: Artifact): Promise<void> | void
+}
+
+function isActiveDispatch(task: TaskRecord, dispatchId: string): boolean {
+  return (
+    task.currentDispatchId === dispatchId &&
+    (task.status === 'running' || task.status === 'paused_question')
+  )
 }
 
 export class TrussOrchestrator {
@@ -61,7 +70,7 @@ export class TrussOrchestrator {
       { type: 'run.created', runId: run.id, workspaceId: run.workspaceId },
       { runId: run.id, workspaceId: run.workspaceId }
     )
-    void this.scheduleRun(run.id)
+    this.scheduleRunInBackground(run.id)
     return this.store.getRun(run.id)
   }
 
@@ -69,16 +78,20 @@ export class TrussOrchestrator {
     const run = this.store.getRun(runId)
     if (run.status !== 'running') return run
 
+    const handles: WorkerHandle[] = []
+    let settled = true
     for (const task of run.tasks) {
-      if (task.currentDispatchId) {
-        const handle = this.activeHandles.get(task.currentDispatchId)
-        if (handle) {
-          this.activeHandles.delete(task.currentDispatchId)
-          await handle.cancel(reason).catch(() => {})
-          this.store.finishDispatch(task.currentDispatchId, 'cancelled')
+      const dispatchId = task.currentDispatchId
+      if (dispatchId && isActiveDispatch(task, dispatchId)) {
+        const handle = this.activeHandles.get(dispatchId)
+        if (!this.settle(run.workspaceId, {
+          runId, taskId: task.taskId, dispatchId, status: 'cancelled', error: reason
+        })) {
+          settled = false
+          continue
         }
-      }
-      if (task.status !== 'succeeded' && task.status !== 'failed' && task.status !== 'cancelled') {
+        if (handle) handles.push(handle)
+      } else if (task.status !== 'succeeded' && task.status !== 'failed' && task.status !== 'cancelled') {
         this.store.updateTask(runId, task.taskId, { status: 'cancelled', error: reason })
         this.store.appendEvent(
           { type: 'task.status', runId, taskId: task.taskId, status: 'cancelled', error: reason },
@@ -87,11 +100,8 @@ export class TrussOrchestrator {
       }
     }
 
-    this.store.updateRunStatus(runId, 'cancelled')
-    this.store.appendEvent(
-      { type: 'run.status', runId, status: 'cancelled' },
-      { runId, workspaceId: run.workspaceId }
-    )
+    if (settled) this.finishRun(run, 'cancelled')
+    await Promise.allSettled(handles.map(async (handle) => handle.cancel(reason)))
     return this.store.getRun(runId)
   }
 
@@ -127,77 +137,22 @@ export class TrussOrchestrator {
     return { delivered: true }
   }
 
-  resolveGate(input: {
-    gateId: string
-    decision: GateDecision
-    feedback?: string
-    resolvedBy: string
-  }): GateRecord {
-    const resolved = this.store.resolveGateRecord(input)
-    const run = this.store.getRun(resolved.runId)
-    this.store.appendEvent(
-      { type: 'gate.resolved', gate: resolved },
-      { runId: run.id, workspaceId: run.workspaceId }
-    )
-
-    const task = this.store.getTask(resolved.runId, resolved.taskId)
-
-    if (resolved.phase === 'before') {
-      if (input.decision === 'approve') {
-        this.store.updateTask(run.id, task.taskId, { status: 'ready' })
-      } else if (input.decision === 'revise') {
-        const nextInput = {
-          ...task.input,
-          ...(input.feedback ? { _revisionFeedback: input.feedback } : {})
-        }
-        this.store.updateTask(run.id, task.taskId, { status: 'ready', input: nextInput })
-      } else {
-        const reason = input.feedback ?? 'Rejected at pre-execution gate'
-        this.store.updateTask(run.id, task.taskId, { status: 'cancelled', error: reason })
-        this.store.appendEvent(
-          { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'cancelled', error: reason },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      }
-    } else {
-      if (input.decision === 'approve') {
-        this.store.updateTask(run.id, task.taskId, { status: 'succeeded' })
-        this.store.appendEvent(
-          {
-            type: 'task.status',
-            runId: run.id,
-            taskId: task.taskId,
-            status: 'succeeded',
-            nodeId: task.assignedNodeId,
-            dispatchId: task.currentDispatchId,
-            summary: task.summary
-          },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      } else if (input.decision === 'revise') {
-        const nextInput = {
-          ...task.input,
-          ...(input.feedback ? { _revisionFeedback: input.feedback } : {})
-        }
-        this.store.updateTask(run.id, task.taskId, { status: 'ready', input: nextInput })
-      } else {
-        const reason = input.feedback ?? 'Rejected at review gate'
-        this.store.updateTask(run.id, task.taskId, { status: 'failed', error: reason })
-        this.store.appendEvent(
-          { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'failed', error: reason },
-          { runId: run.id, workspaceId: run.workspaceId }
-        )
-      }
-    }
-
-    void this.scheduleRun(run.id)
-    return resolved
+  resolveGate(input: RpcParamsOutput<'gate.resolve'>): GateRecord {
+    return this.store.resolveGateRecord(input, (runId) => {
+      this.scheduleRunInBackground(runId)
+    })
   }
 
   async close(): Promise<void> {
     const handles = [...this.activeHandles.values()]
     this.activeHandles.clear()
     await Promise.allSettled(handles.map((h) => h.cancel('Runtime shutting down')))
+  }
+
+  private scheduleRunInBackground(runId: string): void {
+    void this.scheduleRun(runId).catch((error) => {
+      process.emitWarning(`Cannot schedule run ${runId}: ${error}`)
+    })
   }
 
   private async scheduleRun(runId: string): Promise<void> {
@@ -271,10 +226,60 @@ export class TrussOrchestrator {
   }
 
   private async launchTask(run: RunRecord, workspace: Workspace, candidate: TaskRecord): Promise<void> {
+    // Nested launches must let running listeners cancel before starting external work.
+    if (this.store.isPublishing) await Promise.resolve()
     const dispatchId = `dsp_${randomUUID().slice(0, 12)}`
     // A worker can reenter scheduling and start a retry before an earlier start returns.
-    const task = this.store.claimReadyTask(run.id, candidate.taskId, candidate.attempts, dispatchId)
+    let task
+    try {
+      task = this.store.claimReadyTask(run.id, candidate.taskId, candidate.attempts, dispatchId)
+    } catch (error) {
+      // Retry only the diagnostic write. A competing writer may still hold the lock.
+      const message = `Cannot claim ${run.id}/${candidate.taskId}: ${error}`
+      let lastError: unknown
+      for (const delay of [0, 25, 100]) {
+        if (delay) await setTimeout(delay)
+        else await setImmediate()
+        try {
+          if (!this.store.failReadyTask(run.workspaceId, candidate, message)) return
+        } catch (failure) {
+          lastError = failure
+          continue
+        }
+        await this.scheduleRun(run.id)
+        return
+      }
+      process.emitWarning(`${message}. Cannot persist failure: ${lastError}`)
+      return
+    }
     if (!task) return
+
+    // Older runners first report placement with an event or the returned handle.
+    let awaitingPlacement = true
+    let ended = false
+    const active = () => {
+      if (ended) return false
+      const latest = this.store.getTask(run.id, task.taskId)
+      return isActiveDispatch(latest, dispatchId) && latest.error === null
+    }
+    const place = (nodeId: string) => {
+      if (!active()) return false
+      if (!awaitingPlacement) return true
+      this.store.assignDispatchNode(run.id, task.taskId, dispatchId, nodeId)
+      awaitingPlacement = false
+      this.store.appendEvent(
+        { type: 'task.status', runId: run.id, taskId: task.taskId, status: 'running', nodeId, dispatchId },
+        { runId: run.id, workspaceId: run.workspaceId }
+      )
+      // A running listener can synchronously cancel before the executor starts.
+      return active()
+    }
+    const failStart = (error: unknown) => {
+      if (!active()) return
+      ended = true
+      const message = error instanceof Error ? error.message : String(error)
+      this.handleDispatchFailure(run.id, run.workspaceId, task.taskId, dispatchId, message, false)
+    }
 
     try {
       const upstreamArtifacts = this.store.listArtifactsForTasks(run.id, task.dependsOn)
@@ -290,45 +295,59 @@ export class TrussOrchestrator {
           upstreamArtifacts
         },
         (event, eventNodeId) => {
-          void this.handleWorkerEvent(
-            run.id,
-            run.workspaceId,
-            task.taskId,
-            dispatchId,
-            eventNodeId,
-            event
-          )
+          try {
+            const terminal = event.type === 'completed' || event.type === 'failed'
+            // Even a prior write fault that blocks placement cannot keep input open.
+            if (terminal) this.activeHandles.delete(dispatchId)
+            if (!place(eventNodeId)) return
+            ended = terminal
+            void this.handleWorkerEvent(
+              run.id, run.workspaceId, task.taskId, dispatchId, eventNodeId, event
+            ).catch((error) => {
+              const message = `Dispatch ${dispatchId}: ${error}`
+              if (terminal) this.reportSettlementError(dispatchId, message)
+              else process.emitWarning(message)
+            })
+          } catch (error) {
+            failStart(error)
+          }
+        },
+        (nodeId) => {
+          if (!place(nodeId)) throw new TrussRpcError('CONFLICT', 'Dispatch no longer active')
         }
       )
-      this.store.recordDispatch({
-        dispatchId,
-        runId: run.id,
-        taskId: task.taskId,
-        nodeId,
-        attempt: task.attempts
-      })
-      const latest = this.store.getTask(run.id, task.taskId)
-      if (
-        latest.currentDispatchId === dispatchId &&
-        (latest.status === 'running' || latest.status === 'paused_question')
-      ) {
+      if (ended) return
+      if (place(nodeId)) {
         this.activeHandles.set(dispatchId, handle)
+      } else {
+        ended = true
+        await handle.cancel('Dispatch cancelled during startup')
       }
-      this.store.updateTask(run.id, task.taskId, { assignedNodeId: nodeId })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId: run.id,
-          taskId: task.taskId,
-          status: latest.status,
-          nodeId,
-          dispatchId
-        },
-        { runId: run.id, workspaceId: run.workspaceId }
-      )
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.handleDispatchFailure(run.id, run.workspaceId, task.taskId, dispatchId, message, false)
+      failStart(error)
+    }
+  }
+
+  private settle(workspaceId: string, result: DispatchSettlement): boolean {
+    const { dispatchId } = result
+    try {
+      if (!this.store.settleDispatch(workspaceId, result)) return false
+      this.activeHandles.delete(dispatchId)
+      return true
+    } catch (error) {
+      const cause = 'error' in result ? ` (${result.error})` : ''
+      const message = `Cannot settle ${dispatchId} as ${result.status}${cause}: ${error}`
+      this.reportSettlementError(dispatchId, message)
+      return false
+    }
+  }
+
+  private reportSettlementError(dispatchId: string, message: string): void {
+    process.emitWarning(message)
+    try {
+      this.store.recordSettlementError(dispatchId, message)
+    } catch (failure) {
+      process.emitWarning(`Cannot record settlement error for ${dispatchId}: ${failure}`)
     }
   }
 
@@ -340,9 +359,6 @@ export class TrussOrchestrator {
     nodeId: string,
     event: WorkerEvent
   ): Promise<void> {
-    const task = this.store.getTask(runId, taskId)
-    if (task.currentDispatchId !== dispatchId) return
-
     this.store.appendEvent(
       { type: 'worker.event', runId, taskId, dispatchId, nodeId, event },
       { runId, workspaceId }
@@ -378,61 +394,19 @@ export class TrussOrchestrator {
     }
 
     if (event.type === 'completed') {
-      this.activeHandles.delete(dispatchId)
-      this.store.finishDispatch(dispatchId, 'succeeded')
-      const gateMeta = this.store.getTaskGateMeta(runId, taskId)
-
-      if (gateMeta.gateAfter) {
-        const prompt =
-          typeof gateMeta.gateAfter === 'object' && gateMeta.gateAfter.prompt
-            ? gateMeta.gateAfter.prompt
-            : `Review output of task "${task.title ?? taskId}": ${event.summary}`
-        this.store.updateTask(runId, taskId, {
-          status: 'review_gate',
-          summary: event.summary,
-          output: event.output
-        })
-        const gate = this.store.createGate({ runId, taskId, phase: 'after', prompt })
-        this.store.appendEvent(
-          {
-            type: 'task.status',
-            runId,
-            taskId,
-            status: 'review_gate',
-            nodeId,
-            dispatchId,
-            summary: event.summary
-          },
-          { runId, workspaceId }
-        )
-        this.store.appendEvent({ type: 'gate.opened', gate }, { runId, workspaceId })
-        return
-      }
-
-      this.store.updateTask(runId, taskId, {
-        status: 'succeeded',
+      const { gateAfter } = this.store.getTaskGateMeta(runId, taskId)
+      const settled = this.settle(workspaceId, {
+        runId, taskId, dispatchId, nodeId,
+        status: gateAfter ? 'review_gate' : 'succeeded',
+        prompt: typeof gateAfter === 'object' ? gateAfter.prompt : undefined,
         summary: event.summary,
         output: event.output
       })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId,
-          taskId,
-          status: 'succeeded',
-          nodeId,
-          dispatchId,
-          summary: event.summary
-        },
-        { runId, workspaceId }
-      )
-      await this.scheduleRun(runId)
+      if (settled && !gateAfter) await this.scheduleRun(runId)
       return
     }
 
     if (event.type === 'failed') {
-      this.activeHandles.delete(dispatchId)
-      this.store.finishDispatch(dispatchId, 'failed')
       this.handleDispatchFailure(
         runId,
         workspaceId,
@@ -453,40 +427,11 @@ export class TrussOrchestrator {
     retryable: boolean
   ): void {
     const task = this.store.getTask(runId, taskId)
-    if (retryable && task.attempts <= task.maxRetries) {
-      this.store.updateTask(runId, taskId, {
-        status: 'ready',
-        error: errorMessage
-      })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId,
-          taskId,
-          status: 'ready',
-          dispatchId,
-          error: errorMessage
-        },
-        { runId, workspaceId }
-      )
-    } else {
-      this.store.updateTask(runId, taskId, {
-        status: 'failed',
-        error: errorMessage
-      })
-      this.store.appendEvent(
-        {
-          type: 'task.status',
-          runId,
-          taskId,
-          status: 'failed',
-          dispatchId,
-          error: errorMessage
-        },
-        { runId, workspaceId }
-      )
+    if (!isActiveDispatch(task, dispatchId)) return
+    const status = retryable && task.attempts <= task.maxRetries ? 'ready' : 'failed'
+    if (this.settle(workspaceId, { runId, taskId, dispatchId, status, error: errorMessage })) {
+      this.scheduleRunInBackground(runId)
     }
-    void this.scheduleRun(runId)
   }
 
   private checkRunConvergence(runId: string): void {
@@ -501,10 +446,14 @@ export class TrussOrchestrator {
     const allSucceeded = run.tasks.every((t) => t.status === 'succeeded')
     const nextStatus = allSucceeded ? 'succeeded' : anyFailed ? 'failed' : 'cancelled'
 
-    this.store.updateRunStatus(runId, nextStatus)
-    this.store.appendEvent(
-      { type: 'run.status', runId, status: nextStatus },
-      { runId, workspaceId: run.workspaceId }
-    )
+    this.finishRun(run, nextStatus)
+  }
+
+  private finishRun(run: RunRecord, status: Exclude<RunRecord['status'], 'running'>): void {
+    try {
+      this.store.finishRun(run, status)
+    } catch (error) {
+      process.emitWarning(`Cannot finish run ${run.id} as ${status}: ${error}`)
+    }
   }
 }

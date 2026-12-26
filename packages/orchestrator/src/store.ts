@@ -21,10 +21,22 @@ import type {
 } from '@truss/protocol'
 import { TrussRpcError } from '@truss/transport'
 
+// A losing gate claim can briefly overlap the winner's follow-up writes.
+const WRITE_TIMEOUT_MS = 10
+
 export interface InternalTaskMeta {
   gateBefore?: boolean | { prompt?: string }
   gateAfter?: boolean | { prompt?: string }
 }
+
+export type DispatchSettlement = {
+  runId: string
+  taskId: string
+  dispatchId: string
+} & (
+  | { status: 'failed' | 'ready' | 'cancelled'; error: string }
+  | { status: 'succeeded' | 'review_gate'; nodeId: string; summary: string; output?: unknown; prompt?: string }
+)
 
 type EventScope = Pick<RpcParamsOutput<'events.subscribe'>, 'runId' | 'workspaceId'>
 type EventListener = (envelope: RuntimeEventEnvelope) => void
@@ -38,9 +50,11 @@ interface StoredEvent {
 export class TrussStore {
   private readonly db: DatabaseSync
   private readonly eventListeners = new Set<EventScope & { listener: EventListener }>()
+  private pendingEvents?: StoredEvent[]
+  private readonly pendingSchedules = new Map<string, (runId: string) => void>()
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath)
+    this.db = new DatabaseSync(dbPath, { timeout: WRITE_TIMEOUT_MS })
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;')
     }
@@ -67,12 +81,42 @@ export class TrussStore {
   appendEvent(event: RuntimeEventPayload, scope?: EventScope): RuntimeEventEnvelope {
     if (this.db.isTransaction) throw new Error('Cannot publish events before commit')
     const stored = this.insertEvent(event, scope)
-    for (const { listener, runId, workspaceId } of this.eventListeners) {
-      if (runId !== undefined && runId !== stored.runId) continue
-      if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
-      listener(stored.envelope)
-    }
+    this.publish(stored)
     return stored.envelope
+  }
+
+  get isPublishing(): boolean {
+    return this.pendingEvents !== undefined
+  }
+
+  private publish(...events: StoredEvent[]): void {
+    // A listener can commit another batch before the current batch finishes.
+    if (this.pendingEvents) {
+      this.pendingEvents.push(...events)
+      return
+    }
+    this.pendingEvents = events
+    const errors: unknown[] = []
+    try {
+      for (const stored of events) {
+        for (const { listener, runId, workspaceId } of this.eventListeners) {
+          if (runId !== undefined && runId !== stored.runId) continue
+          if (workspaceId !== undefined && workspaceId !== stored.workspaceId) continue
+          try {
+            listener(stored.envelope)
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+      }
+    } finally {
+      this.pendingEvents = undefined
+    }
+    // Scheduling can publish another batch. Finish cancellation listeners and detach this batch first.
+    const schedules = [...this.pendingSchedules]
+    this.pendingSchedules.clear()
+    for (const [runId, schedule] of schedules) schedule(runId)
+    if (errors.length) throw errors[0]
   }
 
   private insertEvent(event: RuntimeEventPayload, scope?: EventScope): StoredEvent {
@@ -303,6 +347,21 @@ export class TrussStore {
       .run(status, now, runId)
   }
 
+  finishRun(run: RunRecord, status: Exclude<RunStatus, 'running'>): void {
+    const { id: runId, workspaceId } = run
+    const event = this.transaction(() => {
+      const result = this.db
+        .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'`)
+        .run(status, new Date().toISOString(), runId)
+      if (!result.changes) {
+        if (this.getRun(runId).status === 'running') throw new Error('Run update was ignored')
+        return
+      }
+      return this.insertEvent({ type: 'run.status', runId, status }, { runId, workspaceId })
+    })
+    if (event) this.publish(event)
+  }
+
   getTask(runId: string, taskId: string): TaskRecord {
     const row = this.db
       .prepare(`SELECT * FROM tasks WHERE run_id = ? AND task_id = ?`)
@@ -328,23 +387,99 @@ export class TrussStore {
     return rows.map((r) => this.mapTask(r))
   }
 
+  private withClaimTimeout<T>(claim: () => T): T {
+    // Limit the longer wait to competing claims and restore the default before callbacks.
+    this.db.exec('PRAGMA busy_timeout = 250')
+    try {
+      return claim()
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`)
+    }
+  }
+
+  private isClaimable(runId: string, taskId: string, attempts: number): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM tasks JOIN runs ON runs.id = tasks.run_id
+       WHERE run_id = ? AND task_id = ? AND attempts = ? AND tasks.status = 'ready'
+         AND runs.status = 'running'`
+    ).get(runId, taskId, attempts)
+  }
+
   claimReadyTask(
     runId: string,
     taskId: string,
     expectedAttempts: number,
     dispatchId: string
   ): TaskRecord | undefined {
-    const row = this.db
-      .prepare(
-        `UPDATE tasks
-         SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
-             error = NULL, updated_at = ?
+    return this.transaction(() => {
+      const row = this.withClaimTimeout(() => this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'running', current_dispatch_id = ?, attempts = attempts + 1,
+               assigned_node_id = NULL, error = NULL, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
+             AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
+           RETURNING *`
+        )
+        .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts))
+      if (!row) {
+        if (this.isClaimable(runId, taskId, expectedAttempts)) throw new Error('Task claim was ignored')
+        return
+      }
+      const task = this.mapTask(row)
+      // Placement follows plugin hooks. The existing NOT NULL column uses '' until then.
+      this.recordDispatch({ runId, taskId, dispatchId, attempt: task.attempts, nodeId: '' })
+      return task
+    })
+  }
+
+  failReadyTask(workspaceId: string, task: TaskRecord, error: string): boolean {
+    const { runId, taskId, attempts } = task
+    const event = this.transaction(() => {
+      const result = this.db.prepare(
+        `UPDATE tasks SET status = 'failed', error = ?, updated_at = ?
          WHERE run_id = ? AND task_id = ? AND status = 'ready' AND attempts = ?
-           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')
-         RETURNING *`
+           AND EXISTS (SELECT 1 FROM runs WHERE id = tasks.run_id AND status = 'running')`
+      ).run(error, new Date().toISOString(), runId, taskId, attempts)
+      if (!result.changes) {
+        if (this.isClaimable(runId, taskId, attempts)) throw new Error('Claim diagnostic was ignored')
+        return
+      }
+      return this.insertEvent(
+        { type: 'task.status', runId, taskId, status: 'failed', error },
+        { runId, workspaceId }
       )
-      .get(dispatchId, new Date().toISOString(), runId, taskId, expectedAttempts)
-    return row && this.mapTask(row)
+    })
+    if (!event) return false
+    this.publish(event)
+    return true
+  }
+
+  private transaction<T>(write: () => T): T {
+    this.db.exec('BEGIN')
+    try {
+      const result = write()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  assignDispatchNode(runId: string, taskId: string, dispatchId: string, nodeId: string): void {
+    this.transaction(() => {
+      const task = this.db
+        .prepare(
+          `UPDATE tasks SET assigned_node_id = ?, updated_at = ?
+           WHERE run_id = ? AND task_id = ? AND current_dispatch_id = ? AND status = 'running'`
+        )
+        .run(nodeId, new Date().toISOString(), runId, taskId, dispatchId)
+      const dispatch = this.db
+        .prepare(`UPDATE dispatches SET node_id = ? WHERE id = ? AND status = 'running'`)
+        .run(nodeId, dispatchId)
+      if (!task.changes || !dispatch.changes) throw new Error(`Cannot assign dispatch ${dispatchId}`)
+    })
   }
 
   updateTask(
@@ -405,19 +540,64 @@ export class TrussStore {
     attempt: number
   }): void {
     const now = new Date().toISOString()
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO dispatches (id, run_id, task_id, node_id, attempt, status, started_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(input.dispatchId, input.runId, input.taskId, input.nodeId, input.attempt, 'running', now)
+    if (!result.changes) throw new Error(`Cannot record dispatch ${input.dispatchId}`)
   }
 
   finishDispatch(dispatchId: string, status: 'succeeded' | 'failed' | 'cancelled'): void {
     const now = new Date().toISOString()
-    this.db
-      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ?`)
+    const result = this.db
+      .prepare(`UPDATE dispatches SET status = ?, finished_at = ? WHERE id = ? AND status = 'running'`)
       .run(status, now, dispatchId)
+    if (!result.changes) throw new Error(`Cannot finish dispatch ${dispatchId}`)
+  }
+
+  settleDispatch(workspaceId: string, result: DispatchSettlement): boolean {
+    const { runId, taskId, dispatchId, status } = result
+    const scope = { runId, workspaceId }
+    const events = this.transaction(() => {
+      const task = this.getTask(runId, taskId)
+      if (task.currentDispatchId !== dispatchId) return
+      if (task.status !== 'running' && task.status !== 'paused_question') return
+
+      const outcome = status === 'ready' ? 'failed' : status === 'review_gate' ? 'succeeded' : status
+      this.finishDispatch(dispatchId, outcome)
+      const patch = 'error' in result
+        ? { status, error: result.error }
+        : { status, summary: result.summary, output: result.output }
+      const updated = this.updateTask(runId, taskId, patch)
+      if (updated.status !== status) throw new Error(`Cannot update task ${taskId}`)
+
+      const details = 'error' in result
+        ? { error: result.error }
+        : { summary: result.summary, nodeId: result.nodeId }
+      const events = [this.insertEvent(
+        { type: 'task.status', runId, taskId, dispatchId, status, ...details }, scope
+      )]
+      if (result.status === 'review_gate') {
+        const prompt = result.prompt || `Review output of task "${task.title ?? taskId}": ${result.summary}`
+        const gate = this.createGate({ runId, taskId, phase: 'after', prompt })
+        events.push(this.insertEvent({ type: 'gate.opened', gate }, scope))
+      }
+      return events
+    })
+    if (!events) return false
+    this.publish(...events)
+    return true
+  }
+
+  recordSettlementError(dispatchId: string, message: string): void {
+    const active = "current_dispatch_id = ? AND status IN ('running', 'paused_question')"
+    const result = this.db.prepare(`UPDATE tasks SET error = ?, updated_at = ? WHERE ${active}`)
+      .run(message, new Date().toISOString(), dispatchId)
+    if (!result.changes && this.db.prepare(`SELECT 1 FROM tasks WHERE ${active}`).get(dispatchId)) {
+      throw new Error('Settlement diagnostic was ignored')
+    }
   }
 
   // --- Decision Gates ---
@@ -470,7 +650,7 @@ export class TrussStore {
       createdAt: now,
       resolvedAt: null
     }
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO gates (id, run_id, task_id, phase, prompt, status, feedback, resolved_by, created_at, resolved_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -487,6 +667,7 @@ export class TrussStore {
         gate.createdAt,
         null
       )
+    if (!result.changes) throw new Error(`Cannot create gate for ${gate.taskId}`)
     return gate
   }
 
@@ -527,28 +708,149 @@ export class TrussStore {
     return rows.map((r) => this.mapGate(r))
   }
 
-  resolveGateRecord(input: {
-    gateId: string
-    decision: GateDecision
-    feedback?: string
-    resolvedBy: string
-  }): GateRecord {
-    const gate = this.getGate(input.gateId)
-    if (gate.status !== 'open') {
-      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is already ${gate.status}`)
-    }
+  resolveGateRecord(
+    input: RpcParamsOutput<'gate.resolve'>,
+    onApplied?: (runId: string) => void
+  ): GateRecord {
     const statusMap: Record<GateDecision, GateStatus> = {
       approve: 'approved',
       reject: 'rejected',
       revise: 'revised'
     }
-    const now = new Date().toISOString()
-    this.db
-      .prepare(
-        `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`
+    const status = statusMap[input.decision]
+    const feedback = input.feedback ?? null
+    const replay = (gate: GateRecord) => {
+      if (gate.status === status && gate.feedback === feedback && gate.resolvedBy === input.resolvedBy) {
+        return gate
+      }
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is already ${gate.status}`)
+    }
+
+    // Replays need no writer lock. Only the conditional write can claim an open gate.
+    const gate = this.getGate(input.gateId)
+    if (gate.status !== 'open') return replay(gate)
+
+    const events: StoredEvent[] = []
+    let resolved: GateRecord
+    this.db.exec('BEGIN')
+    try {
+      const claim = this.db.prepare(
+        `UPDATE gates SET status = ?, feedback = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ? AND status = 'open' RETURNING *`
       )
-      .run(statusMap[input.decision], input.feedback ?? null, input.resolvedBy, now, gate.id)
-    return this.getGate(gate.id)
+      const row = this.withClaimTimeout(() =>
+        claim.get(status, feedback, input.resolvedBy, new Date().toISOString(), gate.id)
+      )
+      if (!row) {
+        this.db.exec('ROLLBACK')
+        return replay(this.getGate(gate.id))
+      }
+
+      resolved = this.mapGate(row)
+      const { runId, taskId } = resolved
+      const task = this.getTask(runId, taskId)
+      const workspaceId = this.checkCurrentGate(resolved, task)
+      const scope = { runId, workspaceId }
+      const taskEvent = this.applyGateDecision(resolved, task)
+      events.push(this.insertEvent({ type: 'gate.resolved', gate: resolved }, scope))
+      if (taskEvent) events.push(this.insertEvent(taskEvent, scope))
+      this.db.exec('COMMIT')
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      throw error
+    }
+
+    if (onApplied) this.pendingSchedules.set(resolved.runId, onApplied)
+    this.publish(...events)
+    return resolved
+  }
+
+  private checkCurrentGate(gate: GateRecord, task: TaskRecord): string {
+    const { runId, taskId, phase } = gate
+    const meta = this.getTaskGateMeta(runId, taskId)
+    const waiting =
+      (phase === 'before' && meta.gateBefore && task.status === 'awaiting_gate') ||
+      (phase === 'after' && meta.gateAfter && task.status === 'review_gate')
+    // Include resolved gates when checking recency so an old duplicate never becomes current.
+    const current = this.db.prepare(
+      `SELECT r.workspace_id, g.id
+       FROM gates g JOIN runs r ON r.id = g.run_id
+       WHERE g.run_id = ? AND g.task_id = ? AND r.status = 'running'
+       ORDER BY g.rowid DESC LIMIT 1`
+    ).get(runId, taskId)
+    if (!waiting || current?.id !== gate.id) {
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} is no longer current`)
+    }
+    if (!this.matchesGateAttempt(gate, task)) {
+      throw new TrussRpcError('CONFLICT', `Gate ${gate.id} belongs to a different attempt`)
+    }
+    // An older open gate blocks reopening. An interrupted approval would bypass it.
+    if (phase === 'before' && gate.status === 'revised') {
+      const duplicate = this.db.prepare(
+        `SELECT 1 FROM gates WHERE run_id = ? AND task_id = ? AND phase = 'before'
+           AND status IN ('open', 'approved')`
+      ).get(runId, taskId)
+      if (duplicate) {
+        throw new TrussRpcError('CONFLICT', 'Cannot reopen a before gate with an open or approved duplicate')
+      }
+    }
+    return String(current.workspace_id)
+  }
+
+  private matchesGateAttempt(gate: GateRecord, task: TaskRecord): boolean {
+    // Retries and review revisions reuse the original pre-execution approval.
+    if (gate.phase === 'before') return task.attempts === 0 && task.currentDispatchId === null
+    if (!task.currentDispatchId || task.attempts === 0) return false
+
+    // A synchronous worker can open review before startDispatch returns to record the dispatch.
+    const dispatch = this.db.prepare(
+      `SELECT run_id, task_id, attempt FROM dispatches WHERE id = ?`
+    ).get(task.currentDispatchId)
+    if (dispatch && (
+      dispatch.run_id !== gate.runId ||
+      dispatch.task_id !== gate.taskId ||
+      dispatch.attempt !== task.attempts
+    )) return false
+
+    // The review status preceding gate.opened carries the dispatch ID omitted from GateRecord.
+    const review = this.db.prepare(
+      `SELECT json_extract(payload_json, '$.dispatchId') AS dispatch_id FROM events
+       WHERE run_id = ? AND json_extract(payload_json, '$.taskId') = ?
+         AND json_extract(payload_json, '$.type') = 'task.status'
+         AND json_extract(payload_json, '$.status') = 'review_gate'
+         AND seq < (SELECT seq FROM events WHERE run_id = ?
+                    AND json_extract(payload_json, '$.type') = 'gate.opened'
+                    AND json_extract(payload_json, '$.gate.id') = ?
+                    ORDER BY seq DESC LIMIT 1)
+       ORDER BY seq DESC LIMIT 1`
+    ).get(gate.runId, gate.taskId, gate.runId, gate.id)
+    return review?.dispatch_id === task.currentDispatchId
+  }
+
+  private applyGateDecision(gate: GateRecord, task: TaskRecord): RuntimeEventPayload | undefined {
+    const { runId, taskId, feedback } = gate
+    const before = gate.phase === 'before'
+    let status: TaskStatus = 'ready'
+    let error: string | undefined
+    let input: TaskRecord['input'] | undefined
+    if (gate.status === 'rejected') {
+      status = before ? 'cancelled' : 'failed'
+      error = feedback ?? (before ? 'Rejected at pre-execution gate' : 'Rejected at review gate')
+    } else if (gate.status === 'approved' && !before) {
+      status = 'succeeded'
+    } else if (gate.status === 'revised' && feedback) {
+      input = { ...task.input, _revisionFeedback: feedback }
+    }
+    const updated = this.updateTask(runId, taskId, { status, error, input })
+    if (updated.status !== status) throw new Error('Gate task was not updated')
+    if (status === 'ready') return
+    if (status === 'succeeded') {
+      return {
+        type: 'task.status', runId, taskId, status,
+        nodeId: task.assignedNodeId, dispatchId: task.currentDispatchId, summary: task.summary
+      }
+    }
+    return { type: 'task.status', runId, taskId, status, error }
   }
 
   // --- Artifacts & Annotations ---
