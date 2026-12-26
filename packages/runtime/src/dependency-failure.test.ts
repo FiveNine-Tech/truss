@@ -102,7 +102,7 @@ test('keeps descendants pending through a retry and starts them after success', 
 })
 
 test('does not repeat cancellation when a listener reenters scheduling', async (t) => {
-  const dag = await startDag(t, [...chain, task('other')])
+  const dag = await startDag(t, [...chain, task('other'), task('active')])
   dag.store.onEvent(({ event }) => {
     if (event.type === 'task.status' && event.taskId === 'b' && event.status === 'cancelled') {
       dag.complete('other')
@@ -110,8 +110,38 @@ test('does not repeat cancellation when a listener reenters scheduling', async (
   })
   dag.fail()
   await setImmediate()
+  assert.equal(dag.state().run, 'running')
+  assert.equal(dag.state().tasks.other, 'succeeded')
   assert.deepEqual(dag.cancellations(), ['b', 'c'])
+  dag.complete('active')
+  await setImmediate()
   assert.deepEqual(dag.runStatuses(), ['failed'])
+})
+
+test('a stale scheduling pass cannot promote a sibling twice', async (t) => {
+  const dag = await startDag(t, [task('a'), task('b', ['a']), task('c', ['a']), task('other')])
+  const ready: string[] = []
+  dag.store.onEvent(({ event }) => {
+    if (event.type !== 'task.status' || event.status !== 'ready') return
+    ready.push(event.taskId)
+    if (event.taskId === 'b') dag.complete('other')
+  })
+  dag.complete('a')
+  await setImmediate()
+  assert.equal(dag.state().tasks.other, 'succeeded')
+  assert.deepEqual(ready, ['b', 'c'])
+  assert.deepEqual(dag.starts.sort(), ['a', 'b', 'c', 'other'])
+})
+
+test('pending tasks cannot change after the run ends', async (t) => {
+  const { store, runId } = await startDag(t, chain)
+  const pending = store.getTask(runId, 'b')
+  assert.equal(pending.status, 'pending')
+  store.updateRunStatus(runId, 'cancelled')
+  for (const status of ['ready', 'cancelled'] as const) {
+    assert.equal(store.transitionPendingTask(runId, 'b', status), undefined)
+    assert.deepEqual(store.getTask(runId, 'b'), pending)
+  }
 })
 
 for (const phase of ['before', 'after']) {
