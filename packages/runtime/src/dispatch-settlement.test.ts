@@ -117,6 +117,70 @@ test('a late handle cannot publish or accept input for the retry', async (t) => 
   ])
 })
 
+for (const mode of ['explicit', 'implicit', 'reused ID', 'reentrant', 'nested listener']) {
+  test(`pending input cannot resume a newer question (${mode})`, { timeout: 5000 }, async (t) => {
+    const { runtime, store, orchestrator, start, timeline } = fixture(t)
+    const nextId = mode === 'reused ID' ? 'q1' : 'q2'
+    let askNext!: () => void
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const inputs: (string | undefined)[] = []
+    runtime.registerExecutor({
+      kind: 'test',
+      async start({ dispatchId, emit }) {
+        const ask = (questionId: string) => emit({ type: 'question', questionId, prompt: 'Continue?', ts: 1 })
+        ask('q1')
+        askNext = () => ask(nextId)
+        return {
+          dispatchId,
+          async sendInput(message) {
+            inputs.push(message.replyToQuestionId)
+            if (inputs.length === 1) {
+              if (mode === 'reentrant') askNext()
+              await pending
+            }
+          },
+          async cancel() {}
+        }
+      }
+    })
+    const run = start()
+    await setImmediate()
+    const task = () => store.getTask(run.id, 'a')
+    const dispatch = task().currentDispatchId
+    const answer = (replyToQuestionId?: string) =>
+      orchestrator.sendTaskInput(run.id, 'a', { text: 'yes', replyToQuestionId })
+    const firstId = mode === 'implicit' ? undefined : 'q1'
+    if (mode === 'nested listener') {
+      let nested = false
+      store.onEvent(({ event }) => {
+        if (!nested && event.type === 'worker.event' && event.event.type === 'question') {
+          nested = true
+          askNext()
+        }
+      })
+    }
+    const delivery = answer(firstId)
+    if (mode !== 'reentrant') askNext()
+    const paused = timeline()
+    assert.deepEqual(paused.slice(-2), [['question', dispatch], ['paused_question', dispatch]])
+    release()
+    assert.deepEqual(await delivery, { delivered: true })
+    assert.equal(task().status, 'paused_question')
+    assert.deepEqual(timeline(), paused)
+
+    if (mode === 'explicit') {
+      assert.deepEqual(await answer('q1'), { delivered: true })
+      assert.deepEqual(timeline(), paused)
+    }
+    const secondId = mode === 'implicit' ? undefined : nextId
+    assert.deepEqual(await answer(secondId), { delivered: true })
+    assert.deepEqual(inputs, mode === 'explicit' ? ['q1', 'q1', 'q2'] : [firstId, secondId])
+    assert.equal(task().status, 'running')
+    assert.deepEqual(timeline(), [...paused, ['running', dispatch]])
+  })
+}
+
 for (const outcome of ['cancel', 'complete', 'retry', 'retry with input error']) {
   test(`pending input cannot resume a settled dispatch after ${outcome}`, async (t) => {
     const { runtime, store, orchestrator, start, rows, timeline } = fixture(t)
