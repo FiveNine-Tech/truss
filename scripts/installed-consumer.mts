@@ -15,7 +15,7 @@ assert(endpoint && token)
 const client = await createTrussClient({ endpoint, token, defaultTimeoutMs: 3_000 })
 try {
   assert(client.rpc instanceof TrussRpcClient)
-  assert.equal((await client.node.info()).nodeId, process.argv[2])
+  assert((await client.node.info()).nodeId === process.argv[2], 'SDK and daemon node IDs differ')
   const workspace = await client.workspaces.create({ name: 'smoke', rootPath: process.cwd() })
   let run = await client.runs.create({ workspaceId: workspace.id, tasks: [task] })
   const deadline = Date.now() + 8_000
@@ -30,3 +30,4 @@ try {
 } finally {
   await client.close()
 }
+console.log('smoke completed')

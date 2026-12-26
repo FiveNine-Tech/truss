@@ -48,11 +48,14 @@ function install() {
     ...archives.map(file => `./${file}`), ...tools
   ], { ...consumer, stdio: 'inherit' })
   const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json')))
-  for (const name of packages) {
-    const path = `node_modules/@truss/${name}`
+  const expected = packages.map(name => `node_modules/@truss/${name}`)
+  const installed = Object.keys(lock.packages).filter(path => /(^|\/)node_modules\/@truss\/[^/]+$/.test(path))
+  assert.deepEqual(installed.sort(), expected.sort(), 'Expected only the seven top-level Truss packages')
+  for (const path of expected) {
+    const entry = lock.packages[path]
     assert.equal(realpathSync(join(dir, path)), join(dir, path))
-    assert(archives.some(file => lock.packages[path].resolved === `file:${file}`),
-      `Expected local archive for @truss/${name}`)
+    assert(!entry.link && archives.some(file => entry.resolved === `file:${file}`),
+      `Expected local archive for ${path}`)
   }
 }
 
@@ -97,9 +100,11 @@ async function readReady() {
 }
 
 async function smoke() {
+  copyFileSync(join(import.meta.dirname, 'installed-imports.mjs'), join(dir, 'installed-imports.mjs'))
+  const runtimeEnv = { ...env, NODE_OPTIONS: '--import=./installed-imports.mjs' }
   daemon = spawn('./node_modules/.bin/trussd', [
     '--host', '127.0.0.1', '--port', '0', '--data-dir', join(dir, 'data'), '--mock-workers'
-  ], { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'] })
+  ], { cwd: dir, env: runtimeEnv, stdio: ['ignore', 'pipe', 'ignore'] })
   const closed = once(daemon, 'close')
   const timeout = setTimeout(() => daemon.kill('SIGKILL'), 10_000)
   try {
@@ -110,19 +115,20 @@ async function smoke() {
     assert(/^ws:\/\/127\.0\.0\.1:[1-9]\d*$/.test(ready.wsUrl))
     const options = {
       ...consumer, timeout: 15_000,
-      env: { ...env, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: ready.token }
+      env: { ...runtimeEnv, TRUSS_URL: ready.wsUrl, TRUSS_TOKEN: ready.token }
     }
     const cli = spawnSync('./node_modules/.bin/truss', ['node', 'info'], options)
     if (cli.error) throw cli.error
     assert.equal(cli.status, 0, 'Installed truss node info failed')
     const info = parseMessage(cli.stdout, 'truss node info')
-    assert.equal(info.nodeId, ready.nodeId)
-    assert.equal(info.fingerprint, ready.fingerprint)
+    assert(info.nodeId === ready.nodeId, 'CLI and daemon node IDs differ')
+    assert(info.fingerprint === ready.fingerprint, 'CLI and daemon fingerprints differ')
     const sdk = spawnSync(process.execPath, ['consumer.mjs', ready.nodeId], options)
     if (sdk.status !== 0) {
       console.error(sdk.stderr?.replaceAll(ready.token, '[redacted]'))
       throw sdk.error ?? new Error('Installed SDK consumer failed')
     }
+    assert(sdk.stdout.trim() === 'smoke completed', 'Missing SDK completion message')
   } finally {
     clearTimeout(timeout)
     daemon.kill('SIGTERM')
