@@ -264,16 +264,22 @@ export class TrussRuntime {
                 }
               }
             })
-            .then((handle) => {
-              if (settled) {
-                void handle.cancel('Dispatch already finished')
+            .then(async (handle) => {
+              if (settled || ctx.signal.aborted) {
+                finish()
+                await handle.cancel('Dispatch already finished')
                 return
               }
               this.hostedDispatches.set(params.dispatchId, handle)
               ctx.signal.addEventListener(
                 'abort',
                 () => {
-                  void handle.cancel('Remote caller disconnected').finally(() => finish())
+                  // Stream cancellation and federation.cancel can arrive back to back.
+                  const owned = this.hostedDispatches.get(params.dispatchId) === handle
+                  finish()
+                  if (owned) {
+                    void Promise.resolve().then(() => handle.cancel('Remote caller disconnected')).catch(() => {})
+                  }
                 },
                 { once: true }
               )

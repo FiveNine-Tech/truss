@@ -334,19 +334,52 @@ export class TrussStore {
       .run(status, now, runId)
   }
 
+  private markRunFinished(runId: string, status: Exclude<RunStatus, 'running'>): boolean {
+    const result = this.db
+      .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'`)
+      .run(status, new Date().toISOString(), runId)
+    if (result.changes) return true
+    if (this.getRun(runId).status === 'running') throw new Error('Run update was ignored')
+    return false
+  }
+
   finishRun(run: RunRecord, status: Exclude<RunStatus, 'running'>): void {
     const { id: runId, workspaceId } = run
     const event = this.transaction(() => {
-      const result = this.db
-        .prepare(`UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'`)
-        .run(status, new Date().toISOString(), runId)
-      if (!result.changes) {
-        if (this.getRun(runId).status === 'running') throw new Error('Run update was ignored')
-        return
-      }
+      if (!this.markRunFinished(runId, status)) return
       return this.insertEvent({ type: 'run.status', runId, status }, { runId, workspaceId })
     })
     if (event) this.publish(event)
+  }
+
+  cancelRun(runId: string, reason: string, onCommitted: (dispatches: readonly string[]) => void): void {
+    const events: RuntimeEventEnvelope[] = []
+    const dispatches: string[] = []
+    this.transaction(() => {
+      if (!this.markRunFinished(runId, 'cancelled')) return
+      const run = this.getRun(runId)
+      const scope = { runId, workspaceId: run.workspaceId }
+      for (const task of run.tasks) {
+        const { taskId, status } = task
+        if (status === 'succeeded' || status === 'failed' || status === 'cancelled') continue
+        // Ready retries and review gates can still reference a finished attempt.
+        const dispatchId = status === 'running' || status === 'paused_question'
+          ? task.currentDispatchId ?? undefined : undefined
+        if (dispatchId) {
+          this.finishDispatch(dispatchId, 'cancelled')
+          dispatches.push(dispatchId)
+        }
+        const updated = this.updateTask(runId, taskId, { status: 'cancelled', error: reason })
+        if (updated.status !== 'cancelled') throw new Error(`Cannot update task ${taskId}`)
+        events.push(this.insertEvent(
+          { type: 'task.status', runId, taskId, ...(dispatchId ? { dispatchId } : {}), status: 'cancelled', error: reason }, scope
+        ))
+      }
+      events.push(this.insertEvent({ type: 'run.status', runId, status: 'cancelled' }, scope))
+    })
+    if (!events.length) return
+    onCommitted(dispatches)
+    this.publish(...events)
   }
 
   getTask(runId: string, taskId: string): TaskRecord {
