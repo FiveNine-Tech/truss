@@ -75,6 +75,15 @@ const expectedByScenario = {
     exportStarts: 0
   }
 }
+const precisionReceiptKind = 'beam.precision-check.receipt'
+const precisionReceiptKeys = ['challenge', 'checks', 'cleanup', 'kind', 'version']
+const expectedPrecisionChecks = {
+  exactSafeLimit: 9007199254740991,
+  csvOverflow: 'rejected',
+  revisionOverflow: 'rejected',
+  misreportedJson: 'rejected',
+  exportFailure: 'EXPORT_INTEGRITY'
+}
 const seenRunIds = new Set()
 
 execFileSync('pnpm', ['clean'], build)
@@ -243,9 +252,9 @@ function compileExample() {
   assert(!hostSource.includes('--mock-workers'), 'Trusted host must not expose mock workers')
 }
 
-function precisionTests() {
-  const checkScript = `import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+function precisionCheckSource() {
+  return `import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -259,6 +268,8 @@ import {
 } from './dist/domain.js'
 import { createBeamPlugin } from './dist/workers.js'
 
+const challenge = process.argv[2]
+assert.match(challenge, /^[0-9a-f]{24}$/)
 const maxSafe = Number.MAX_SAFE_INTEGER
 const errorPattern = /totalQuantity exceeds Number\\.MAX_SAFE_INTEGER/
 const baseCsv = readFileSync(join(import.meta.dirname, 'fixtures', 'parts-list.csv'), 'utf8')
@@ -353,10 +364,67 @@ const exportsDir = join(root, '.beam', 'exports')
 assert.equal(!existsSync(exportsDir) || readdirSync(exportsDir).length === 0, true)
 await delay(0)
 assert.equal(plugin.activeHandleCount(), 0)
-console.log('Beam precision regressions passed: safe limit accepted, CSV overflow, revision overflow and misreported JSON rejected without export')
+rmSync(root, { recursive: true, force: true })
+assert.equal(existsSync(root), false, 'Precision workspace cleanup failed')
+const receipt = {
+  kind: 'beam.precision-check.receipt',
+  version: 1,
+  challenge,
+  checks: {
+    exactSafeLimit: safePayload.totalQuantity,
+    csvOverflow: 'rejected',
+    revisionOverflow: 'rejected',
+    misreportedJson: 'rejected',
+    exportFailure: event.code
+  },
+  cleanup: true
+}
+process.stdout.write(JSON.stringify(receipt) + '\\n')
 `
-  writeFileSync(join(dir, 'precision-check.mjs'), checkScript)
-  const result = spawnSync(process.execPath, ['precision-check.mjs'], {
+}
+
+function validatePrecisionReceipt(receipt, challenge) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    throw new Error('Invalid precision receipt: expected an object')
+  }
+  if (Object.keys(receipt).sort().join(',') !== precisionReceiptKeys.join(',')) {
+    throw new Error('Invalid precision receipt fields')
+  }
+  if (receipt.kind !== precisionReceiptKind) throw new Error('Invalid precision receipt kind')
+  if (receipt.version !== 1) throw new Error('Invalid precision receipt version')
+  if (receipt.challenge !== challenge) throw new Error('Mismatched precision receipt challenge')
+  if (!samePlainObject(receipt.checks, expectedPrecisionChecks)) {
+    throw new Error('Mismatched precision receipt checks')
+  }
+  if (receipt.cleanup !== true) throw new Error('Invalid precision receipt cleanup')
+  return receipt
+}
+
+function parsePrecisionResult(result, challenge) {
+  if (result.timedOut) {
+    throw new Error(`Missing precision receipt: timed out${failureContext(result)}`)
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `Missing precision receipt: exit status ${result.status}${failureContext(result)}`
+    )
+  }
+  const lines = result.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0)
+  if (lines.length === 0) throw new Error('Missing precision receipt')
+  if (lines.length > 1) {
+    throw new Error(`Duplicate precision receipts: expected 1 line, got ${lines.length}`)
+  }
+  let receipt
+  try {
+    receipt = JSON.parse(lines[0])
+  } catch {
+    throw new Error('Invalid precision receipt JSON')
+  }
+  return validatePrecisionReceipt(receipt, challenge)
+}
+
+function runPrecisionProcess(scriptFile, challenge) {
+  const result = spawnSync(process.execPath, [scriptFile, challenge], {
     cwd: dir,
     env,
     timeout: 10_000,
@@ -364,12 +432,18 @@ console.log('Beam precision regressions passed: safe limit accepted, CSV overflo
     killSignal: 'SIGKILL'
   })
   if (result.error) throw result.error
-  if (result.status !== 0) {
-    console.error(result.stdout ?? '')
-    console.error(result.stderr ?? '')
-    throw new Error('Beam precision regressions failed')
-  }
-  process.stdout.write(result.stdout)
+  return result
+}
+
+function precisionTests() {
+  const challenge = randomBytes(12).toString('hex')
+  writeFileSync(join(dir, 'precision-check.mjs'), precisionCheckSource())
+  const result = runPrecisionProcess('precision-check.mjs', challenge)
+  parsePrecisionResult(result, challenge)
+  assert.equal(existsSync(join(dir, 'precision-workspace')), false, 'Precision workspace was not cleaned')
+  console.log(
+    'Beam precision regressions passed: safe limit accepted, CSV overflow, revision overflow and misreported JSON rejected without export'
+  )
 }
 
 function runChild(command, args, timeoutMs) {
@@ -650,6 +724,75 @@ async function regressionTests() {
   assert.equal(skippedCancel.result.stdout.trim(), '{"scenario":"cancel","result":"passed"}')
   console.log(
     'Beam receipt regressions passed: missing, duplicate, invalid, mismatched, early exit and skipped cancellation rejected'
+  )
+
+  const validPrecisionReceipt = {
+    kind: precisionReceiptKind,
+    version: 1,
+    challenge: 'regression-precision-challenge',
+    checks: expectedPrecisionChecks,
+    cleanup: true
+  }
+  const parsePrecision = (stdout, challenge = validPrecisionReceipt.challenge) =>
+    parsePrecisionResult(output(stdout), challenge)
+  expectValidationFailure('missing precision receipt', () => parsePrecision(''), /Missing precision receipt/)
+  expectValidationFailure(
+    'duplicate precision receipt',
+    () => parsePrecision(`${JSON.stringify(validPrecisionReceipt)}\n${JSON.stringify(validPrecisionReceipt)}\n`),
+    /Duplicate precision receipts/
+  )
+  expectValidationFailure(
+    'invalid precision receipt',
+    () => parsePrecision('not json\n'),
+    /Invalid precision receipt JSON/
+  )
+  expectValidationFailure(
+    'invalid precision receipt fields',
+    () => parsePrecision(JSON.stringify({ ...validPrecisionReceipt, extra: true })),
+    /Invalid precision receipt fields/
+  )
+  expectValidationFailure(
+    'mismatched precision receipt challenge',
+    () => parsePrecision(JSON.stringify(validPrecisionReceipt), 'other-challenge'),
+    /Mismatched precision receipt challenge/
+  )
+  expectValidationFailure(
+    'mismatched precision receipt checks',
+    () => parsePrecision(
+      JSON.stringify({
+        ...validPrecisionReceipt,
+        checks: { ...validPrecisionReceipt.checks, csvOverflow: 'accepted' }
+      })
+    ),
+    /Mismatched precision receipt checks/
+  )
+  expectValidationFailure(
+    'invalid precision receipt cleanup',
+    () => parsePrecision(JSON.stringify({ ...validPrecisionReceipt, cleanup: false })),
+    /Invalid precision receipt cleanup/
+  )
+
+  const precisionSource = precisionCheckSource()
+  const precisionMarker = 'const challenge = process.argv[2]'
+  assert(precisionSource.includes(precisionMarker), 'Missing precision check marker')
+  writeFileSync(
+    join(dir, 'precision-early-exit.mjs'),
+    precisionSource.replace(precisionMarker, `process.exit(0);\n${precisionMarker}`)
+  )
+  const precisionChallenge = randomBytes(12).toString('hex')
+  const earlyPrecision = runPrecisionProcess('precision-early-exit.mjs', precisionChallenge)
+  assert.equal(earlyPrecision.status, 0)
+  assert.equal(earlyPrecision.stdout.trim(), '')
+  let earlyPrecisionError
+  try {
+    parsePrecisionResult(earlyPrecision, precisionChallenge)
+  } catch (error) {
+    earlyPrecisionError = error
+  }
+  assert(earlyPrecisionError instanceof Error, 'Early precision exit mutation must be rejected')
+  assert.match(earlyPrecisionError.message, /Missing precision receipt/)
+  console.log(
+    'Beam precision receipt regressions passed: missing, duplicate, invalid, mismatched content and early exit rejected'
   )
 }
 
