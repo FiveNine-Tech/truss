@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { tmpdir } from 'node:os'
 import test, { type TestContext } from 'node:test'
 import { TrussStore } from '@truss/orchestrator'
@@ -213,4 +214,69 @@ test('writes during replay follow the snapshot exactly once', { timeout: 5000 },
   const replay = await subscribe(params)()
   assert.ok(replay.some(({ event }) => event.type === 'run.status'))
   assert.deepEqual(sequences(received), sequences(replay))
+})
+
+test('a failed live send detaches before nested writes drain', { timeout: 5000 }, async (t) => {
+  const { runtime, subscribe } = await fixture(t)
+  const { store } = runtime
+  const handler = runtime.createRpcHandlers()['events.subscribe']!
+  const write = (nodeId: string) => store.appendEvent({ type: 'peer.disconnected', nodeId })
+  const params = { afterSeq: write('cursor').seq }
+  const snapshot = write('snapshot')
+  const failed = new AbortController()
+  const healthy = new AbortController()
+  t.after(() => {
+    failed.abort()
+    healthy.abort()
+  })
+  const error = new Error('live send failed')
+  const attempted: RuntimeEventEnvelope[] = []
+  const received: RuntimeEventEnvelope[] = []
+  const stream = handler(
+    params,
+    (envelope) => {
+      attempted.push(envelope)
+      if (envelope.seq === snapshot.seq) write('during replay')
+      if (attempted.length === 3) {
+        write('nested')
+        throw error
+      }
+    },
+    { signal: failed.signal, connectionId: 'failed' }
+  )
+  const result = stream.catch((reason: unknown) => reason)
+  const other = handler(params, (event) => received.push(event), {
+    signal: healthy.signal, connectionId: 'healthy'
+  })
+  const live = write('live')
+  write('later')
+  assert.equal(await result, error)
+  assert.equal(getEventListeners(failed.signal, 'abort').length, 0)
+  healthy.abort()
+  await other
+  const replay = await subscribe(params)()
+  assert.equal(replay.length, 5)
+  assert.deepEqual(received, replay)
+  assert.deepEqual(attempted, replay.filter(({ seq }) => seq <= live.seq))
+})
+
+test('abort during a live send settles before a subsequent throw', { timeout: 5000 }, async (t) => {
+  const { runtime } = await fixture(t)
+  const controller = new AbortController()
+  let calls = 0
+  const stream = runtime.createRpcHandlers()['events.subscribe']!(
+    {},
+    () => {
+      calls++
+      controller.abort()
+      throw new Error('already cancelled')
+    },
+    { signal: controller.signal, connectionId: 'abort' }
+  )
+  const event = { type: 'peer.disconnected', nodeId: 'test' } as const
+  runtime.store.appendEvent(event)
+  runtime.store.appendEvent(event)
+  await stream
+  assert.equal(calls, 1)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
 })
