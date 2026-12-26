@@ -102,6 +102,11 @@ pnpm build
 pnpm test
 ```
 
+`pnpm test` requires the runtime federation suite and runs compiled
+`dist/**/*.test.js` files in packages and apps. Add tests under `src/` as
+`*.test.ts` and rebuild before testing. If output is missing or stale,
+run `pnpm clean && pnpm build`. Run the demo separately.
+
 ### Run the Cross-Node Federation Demo
 
 Starts two independent headless `trussd` nodes (`local-coordinator` and `remote-gpu-node`), pairs them over WebSocket, submits a 4-task DAG that dispatches parallel workers to the remote node, pauses at a human Decision Gate, approves it, and converges:
